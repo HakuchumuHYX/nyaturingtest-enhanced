@@ -33,8 +33,9 @@
         "api_key": "YOUR_RERANK_API_KEY",
         "model": "Qwen/Qwen3-Reranker-4B",
         "base_url": "https://api.siliconflow.cn/v1/rerank",
-        "timeout": 10,
-        "threshold": 0.1
+        "timeout": 30,
+        "threshold": 0.1,
+        "summary_threshold": 0.8
     },
     "web_search": {
         "api_key": "YOUR_DEEPSEEK_API_KEY",

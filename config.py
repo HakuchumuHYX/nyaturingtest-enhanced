@@ -55,6 +55,7 @@ class RerankSettings:
     model: str
     timeout: float
     threshold: float
+    summary_threshold: float
 
 
 @dataclass(frozen=True)
@@ -129,8 +130,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "api_key": "",
         "model": "Qwen/Qwen3-Reranker-4B",
         "base_url": "https://api.siliconflow.cn/v1/rerank",
-        "timeout": 10,
+        # 64 条候选重排一次，10 秒会超时（超时按向量分兜底）
+        "timeout": 30,
         "threshold": 0.1,
+        # 群摘要做重排 query 时的阈值：摘要是完整的话题描述，分数比群聊碎片高一个数量级
+        "summary_threshold": 0.8,
     },
     "web_search": {
         "api_key": "",
@@ -213,6 +217,7 @@ def build_settings(config: dict[str, Any]) -> AppSettings:
             model=str(rerank["model"] or ""),
             timeout=float(rerank["timeout"]),
             threshold=float(rerank["threshold"]),
+            summary_threshold=float(rerank["summary_threshold"]),
         ),
         web_search=WebSearchSettings(
             api_key=str(web_search["api_key"] or ""),

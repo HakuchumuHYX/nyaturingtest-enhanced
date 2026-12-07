@@ -513,16 +513,15 @@ async def _look(
     return TurnResult(replies=replies, react=react, poke=poke)
 
 
-def _search_queries(state: SessionState, unread: list[ChatMessage]) -> tuple[list[str], list[str]]:
+def _search_queries(state: SessionState, unread: list[ChatMessage]) -> tuple[list[str], str]:
     """(最近 3 条说了东西的、新的在前, 话题摘要)。
 
     回复引用、表情、戳一戳这类群友没说什么的不算，免得一段以表情包结尾就没得查。
-    记忆检索每条消息各重排一次，摘要只帮着召回：它和这些人的每条记忆都沾边，重排筛不掉。
+    每条消息各重排一次，摘要也重排但阈值更高：群聊碎片脱离上下文就没意义，摘要能说清这轮在聊什么。
     """
 
     messages = list(dict.fromkeys(m.content.strip() for m in reversed(unread) if m.substantive))
-    summary = state.chat_summary.strip()
-    return messages[:3], [summary] if summary else []
+    return messages[:3], state.chat_summary.strip()
 
 
 async def search_stage(session: Session, unread: list[ChatMessage]) -> MemoryContext:
@@ -531,12 +530,12 @@ async def search_stage(session: Session, unread: list[ChatMessage]) -> MemoryCon
     started_at = time.perf_counter()
     state = session.state
 
-    queries, recall_queries = _search_queries(state, unread)
+    queries, summary = _search_queries(state, unread)
     rag_stats = {
         "session_id": session.id,
         "query_count": len(queries),
         "queries": queries,
-        "recall_queries": recall_queries,
+        "summary": summary,
         "skip_reason": "none",
     }
 
@@ -553,7 +552,7 @@ async def search_stage(session: Session, unread: list[ChatMessage]) -> MemoryCon
     else:
         retrieval = await session.vector_memory.retrieve(
             queries,
-            recall_queries=recall_queries,
+            summary=summary,
             k=RAG_FINAL_K,
             user_ids=user_ids,
             active_user_ids=speaker_ids,
@@ -763,7 +762,7 @@ async def chat_stage(
     photos_on = photos_enabled()
     # 相册和刷到的东西只按第一条（最新的消息）重排：话题碰到了才想起来
     queries, summary = _search_queries(state, unread)
-    topic_queries = [*queries, *summary]
+    topic_queries = [*queries, *([summary] if summary else [])]
     album = await photo_candidates(state.preset, topic_queries) if photos_on else []
     prompt = get_chat_prompt(
         bot_name=state.name,

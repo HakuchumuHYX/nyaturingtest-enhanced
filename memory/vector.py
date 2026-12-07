@@ -34,6 +34,10 @@ QUERY_INSTRUCTION = (
     "Instruct: Given a group chat message, retrieve memories about the chat members "
     "that are relevant to it\nQuery: "
 )
+# Qwen3-Reranker 同样按任务指令打分；不传时接口用网页搜索的默认指令，群聊碎片会被判成不相关
+RERANK_INSTRUCTION = (
+    "Given a group chat message, retrieve memories about the chat members that are relevant to it"
+)
 
 # 印象（玩笑、调侃）不放进每轮都给的档案，走检索：话题碰到才想起，不用另外判断该不该提
 IMPRESSION_CATEGORY = "impression"
@@ -196,8 +200,17 @@ async def embed_texts(texts: list[str], *, instruction: str = "") -> np.ndarray:
     return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
 
 
-async def rerank(query: str, documents: list[str]) -> list[tuple[int, float]] | None:
-    """过了 rerank.threshold 的 (下标, 分数)，分数高的在前；全被筛掉是 []，接口失败是 None。"""
+async def rerank(
+    query: str,
+    documents: list[str],
+    *,
+    instruction: str = "",
+    threshold: float | None = None,
+) -> list[tuple[int, float]] | None:
+    """过了阈值的 (下标, 分数)，分数高的在前；全被筛掉是 []，接口失败是 None。
+
+    instruction 留空就不传，接口用网页搜索的默认指令；threshold 留空用 rerank.threshold。
+    """
 
     global _rerank_client
     settings = get_app_settings()
@@ -205,18 +218,21 @@ async def rerank(query: str, documents: list[str]) -> list[tuple[int, float]] | 
         _rerank_client = httpx.AsyncClient(
             timeout=settings.rerank.timeout, trust_env=False
         )
+    body: dict[str, Any] = {
+        "model": settings.rerank.model,
+        "query": query,
+        "documents": documents,
+        "top_n": len(documents),  # 全排，然后本地过滤
+        "return_documents": False,
+    }
+    if instruction:
+        body["instruction"] = instruction
     started = time.perf_counter()
     try:
         response = await _rerank_client.post(
             settings.rerank.base_url,
             headers={"Authorization": f"Bearer {settings.rerank.api_key}"},
-            json={
-                "model": settings.rerank.model,
-                "query": query,
-                "documents": documents,
-                "top_n": len(documents),  # 全排，然后本地过滤
-                "return_documents": False,
-            },
+            json=body,
         )
         response.raise_for_status()
         # 接口按分数从高到低返回
@@ -230,7 +246,8 @@ async def rerank(query: str, documents: list[str]) -> list[tuple[int, float]] | 
         logger.warning(f"Rerank 失败，只按向量排序: {error_text(e)}")
         return None
     record_llm_call("rerank", settings.rerank.model, None, True, _elapsed_ms(started))
-    return [(index, score) for index, score in scored if score >= settings.rerank.threshold]
+    cutoff = settings.rerank.threshold if threshold is None else threshold
+    return [(index, score) for index, score in scored if score >= cutoff]
 
 
 async def close_clients() -> None:
@@ -323,20 +340,26 @@ class VectorMemory:
         queries: list[str],
         *,
         recall_queries: list[str] = (),
+        summary: str = "",
         k: int,
         user_ids: set[str] | None = None,
         active_user_ids: set[str] = frozenset(),
     ) -> RetrievalResult:
         """检索后按时间衰减/类型/置信度/作用域加权排序，取前 k 条。
 
-        queries 召回后每条各重排一次，同一条记忆取最高分；recall_queries 只参与召回，不重排。
+        queries 召回后每条各重排一次，同一条记忆取最高分；summary 也召回并重排，但用
+        rerank.summary_threshold：它是完整的话题描述，分数比群聊碎片高一个数量级。
+        recall_queries 只参与召回，不重排。
         user_ids 不为 None 时只在参与者含这些人的记忆里找；带 "" 时参与者为空的记忆也算。
         rerank 接口全失败时回退到向量分；rerank 把候选全筛掉不回退：向量分在闲聊上挤在 0.5 上下分不出好坏，回退只会塞进无关记忆。
         """
 
         rerank_queries = _dedupe_preserve_order([q for q in queries if q.strip()])
+        summary = summary.strip()
         unique_queries = _dedupe_preserve_order(
-            rerank_queries + [q for q in recall_queries if q.strip()]
+            rerank_queries
+            + ([summary] if summary else [])
+            + [q for q in recall_queries if q.strip()]
         )
         if not rerank_queries:
             return RetrievalResult([], _retrieval_stats([], []))
@@ -396,12 +419,27 @@ class VectorMemory:
             # 各条分开重排：拼成一条时几句话互相摊薄，相关的记忆分数也被压低。
             # 有一次成功就按成功的算，全失败才按向量分取前若干条
             documents = [item.row.content for item in candidates]
-            reranked = [
-                result
-                for result in await asyncio.gather(
-                    *(rerank(query, documents) for query in rerank_queries)
+            settings = get_app_settings()
+            rerank_calls = [
+                rerank(
+                    query,
+                    documents,
+                    instruction=RERANK_INSTRUCTION,
+                    threshold=settings.rerank.threshold,
                 )
-                if result is not None
+                for query in rerank_queries
+            ]
+            if summary:
+                rerank_calls.append(
+                    rerank(
+                        summary,
+                        documents,
+                        instruction=RERANK_INSTRUCTION,
+                        threshold=settings.rerank.summary_threshold,
+                    )
+                )
+            reranked = [
+                result for result in await asyncio.gather(*rerank_calls) if result is not None
             ]
             best_rerank: dict[int, float] = {}
             for result in reranked:
