@@ -10,9 +10,9 @@ from nonebot import logger
 from nonebot.adapters.onebot.v11 import Bot, Event, Message, MessageSegment
 from nonebot.adapters.onebot.v11.exception import ActionFailed
 
-from ..messages import photos
+from ..images import photos
+from ..images.stickers import Sticker, mark_sent, pick
 from ..messages.faces import Reaction
-from ..messages.stickers import Sticker, mark_sent, pick
 from ..metrics import error_text, log_event
 from ..prompts import PHOTO_BLOCKED_NOTE, PHOTO_FAILED_NOTE, PRESETS
 from ..storage.db import get_photo

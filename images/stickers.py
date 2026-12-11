@@ -19,7 +19,7 @@ from ..config import get_app_settings, get_data_dir
 from ..memory.vector import EMBEDDING_BATCH_SIZE, embed_texts
 from ..metrics import error_text, log_event
 from ..storage import db
-from .image import StickerCaption, cached_caption, forget_caption, join_sticker_caption
+from .vision import StickerCaption, cached_caption, forget_caption, join_sticker_caption
 
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler  # noqa: E402  必须在 require 之后导入

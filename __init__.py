@@ -6,11 +6,12 @@ from . import handlers  # 导入时注册 matcher
 from .chat.groups import cleanup_global_resources, init_enabled_groups
 from .chat.initiative import setup_initiative_job
 from .config import get_data_dir
+from .images.photos import setup_photo_prune_job
+from .images.stickers import load_stickers, setup_sticker_prune_job
+from .images.vision import setup_caption_cache_job
 from .memory.episodes import setup_episode_job
 from .memory.maintenance import setup_maintenance_job
-from .messages.image import setup_image_cache_job
-from .messages.photos import setup_photo_prune_job
-from .messages.stickers import load_stickers, setup_sticker_prune_job
+from .messages.fetch import setup_image_cache_job
 from .persona.status import setup_status_job
 from .storage.backup import setup_backup_job
 from .webconsole.api import setup_console_api
@@ -42,6 +43,7 @@ async def init_db():
     setup_initiative_job()
     setup_status_job()
     setup_image_cache_job()
+    setup_caption_cache_job()
     setup_sticker_prune_job()
     setup_photo_prune_job()
     setup_maintenance_job()

@@ -23,14 +23,15 @@ from nonebot.adapters.onebot.v11.exception import ActionFailed
 from nonebot.exception import NetworkError
 
 from ..chat.session import Session
+from ..images.stickers import collect, note_seen
+from ..images.vision import cached_caption, caption_image, caption_sticker
 from ..llm import VisionInput
 from ..metrics import error_text, log_event
 from ..prompts import truncate_text
 from ..storage.db import get_latest_user_names, message_content, message_sender_name
 from .faces import ensure_faces, face_name
-from .image import cached_caption, caption_image, caption_sticker, fetch_image_input
+from .fetch import fetch_image_input
 from .message import GROUP_BOT_ID, GROUP_BOT_NAME, POKE_PREFIX, REACTION_MARK, ChatMessage, Reacted
-from .stickers import collect, note_seen
 
 CARD_CHARS = 120
 FORWARD_PLACEHOLDER = "[合并转发]"

@@ -9,6 +9,7 @@ from nonebot import logger
 
 from ..config import get_app_settings
 from ..external.search import web_search
+from ..images.photos import candidates as photo_candidates, enabled as photos_enabled
 from ..llm import chat_client, feedback_client
 from ..memory.candidates import save_memory_candidates
 from ..memory.threads import close_threads, open_threads, recommend_since, thread_items
@@ -20,7 +21,6 @@ from ..memory.vector import (
 )
 from ..messages.faces import Reaction
 from ..messages.message import SHORT_CONTEXT_LIMIT, SHORT_TERM_BUFFER_SIZE, ChatMessage
-from ..messages.photos import candidates as photo_candidates, enabled as photos_enabled
 from ..metrics import log_event
 from ..persona.status import (
     apply_chat_status,

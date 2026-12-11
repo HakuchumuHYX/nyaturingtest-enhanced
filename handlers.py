@@ -43,6 +43,9 @@ from .chat.groups import (
 )
 from .chat.session import Session
 from .config import get_token_stats_model_names
+from .images.photos import remove_by_message as remove_photo_by_message
+from .images.photos import wallpaper as photo_wallpaper
+from .images.stickers import block as block_sticker
 from .memory.query import acquire_query_slot, impression_text, query_memory_profile
 from .messages.convert import (
     forward_id,
@@ -53,11 +56,8 @@ from .messages.convert import (
     read_reaction,
     recall_text,
 )
+from .messages.fetch import fetch_image_input
 from .messages.forward import digest_forward
-from .messages.image import fetch_image_input
-from .messages.photos import remove_by_message as remove_photo_by_message
-from .messages.photos import wallpaper as photo_wallpaper
-from .messages.stickers import block as block_sticker
 from .metrics import error_text, log_event
 from .persona.status import get_status as get_persona_status
 from .persona.status import recent_diary, status_text, today_segments

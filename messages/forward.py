@@ -18,7 +18,7 @@ from ..llm import VisionInput, background_client
 from ..metrics import error_text, log_event
 from ..prompts import get_forward_prompt
 from .convert import FORWARD_PLACEHOLDER, is_sticker_segment, segment_text
-from .image import fetch_image_input
+from .fetch import fetch_image_input
 from .message import ChatMessage
 
 # 上限只为控制单次请求的大小；超出的在提示词里注明，不悄悄丢

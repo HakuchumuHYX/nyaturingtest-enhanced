@@ -22,7 +22,7 @@ from ..memory.vector import embed_texts, rerank
 from ..metrics import error_text, log_event
 from ..prompts import RolePreset, get_photo_request, get_photo_rewrite_prompt
 from ..storage import db
-from .image import caption_image, forget_caption
+from .vision import caption_image, forget_caption
 
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler  # noqa: E402  必须在 require 之后导入

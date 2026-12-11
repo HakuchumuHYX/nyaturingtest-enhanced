@@ -12,9 +12,9 @@ from nonebot import logger, require
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler  # noqa: E402  必须在 require 之后导入
 
+from ..images.photos import enabled as photos_enabled  # noqa: E402
 from ..llm import chat_client  # noqa: E402
 from ..memory.threads import close_threads, open_threads, recommend_since, thread_items  # noqa: E402
-from ..messages.photos import enabled as photos_enabled  # noqa: E402
 from ..metrics import log_event  # noqa: E402
 from ..persona.status import (  # noqa: E402
     current_weather,

@@ -5,10 +5,10 @@ from dataclasses import dataclass
 
 from nonebot import logger
 
+from ..images.photos import PHOTO_KINDS
 from ..memory.candidates import clamp01
 from ..messages.faces import Reaction, reaction_emoji
 from ..messages.message import ChatMessage
-from ..messages.photos import PHOTO_KINDS
 from ..metrics import log_event
 from ..prompts import STICKER_TAGS, SUMMARY_CHARS
 from .domain import EmotionState
