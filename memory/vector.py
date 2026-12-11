@@ -16,7 +16,7 @@ from tortoise.transactions import in_transaction
 from ..config import get_app_settings
 from ..metrics import error_text
 from ..storage.models import MemoryModel
-from ..webconsole_store import record_llm_call
+from ..webconsole.store import record_llm_call
 
 RAG_FINAL_K = 20
 RAG_PER_QUERY_RECALL_K = 40

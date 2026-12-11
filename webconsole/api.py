@@ -1,6 +1,6 @@
 """给 WebConsole 拉当前状态的只读接口，挂在 NoneBot 自带的 FastAPI 上。
 
-历史不在这里，见 webconsole_store.py。这里必须只读：心情和好感度的 settle() 会改状态，
+历史不在这里，见 webconsole/store.py。这里必须只读：心情和好感度的 settle() 会改状态，
 都要在副本上算，否则看控制台会影响她。这组路径 nginx 不转发，但里面有聊天内容，同机其他进程也连得上，所以要 token。
 """
 
@@ -13,16 +13,16 @@ import nonebot
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from nonebot import logger
 
-from .chat.engagement import unread_count
-from .chat.groups import sessions
-from .chat.session import Session
-from .config import get_app_settings, get_token_stats_model_names
-from .llm import background_client, chat_client, feedback_client
-from .memory.threads import KINDS
-from .metrics import error_text
-from .persona.status import get_status
-from .prompts import describe_mood
-from .storage.db import (
+from ..chat.engagement import unread_count
+from ..chat.groups import sessions
+from ..chat.session import Session
+from ..config import get_app_settings, get_token_stats_model_names
+from ..llm import background_client, chat_client, feedback_client
+from ..memory.threads import KINDS
+from ..metrics import error_text
+from ..persona.status import get_status
+from ..prompts import describe_mood
+from ..storage.db import (
     get_latest_user_names,
     load_digest_day,
     load_life,
@@ -31,7 +31,7 @@ from .storage.db import (
     token_usage_by_model,
     token_usage_by_session,
 )
-from .storage.models import PersonaGroupModel, SessionModel, ThreadModel
+from ..storage.models import PersonaGroupModel, SessionModel, ThreadModel
 
 ROUTE_PREFIX = "/nyaturingtest/api"
 GROUP_NAMES_TTL_SECONDS = 600

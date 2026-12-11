@@ -46,7 +46,7 @@ from ..prompts import (
 )
 from ..storage.db import get_catch_up, get_history_before, get_messages_between
 from ..storage.models import ThreadModel
-from ..webconsole_store import record_look
+from ..webconsole.store import record_look
 from .domain import PersonProfile
 from .engagement import (
     LOOK_MAX_MESSAGES,

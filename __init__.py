@@ -13,8 +13,8 @@ from .messages.photos import setup_photo_prune_job
 from .messages.stickers import load_stickers, setup_sticker_prune_job
 from .persona.status import setup_status_job
 from .storage.backup import setup_backup_job
-from .webconsole_api import setup_console_api
-from .webconsole_store import close_store, open_store
+from .webconsole.api import setup_console_api
+from .webconsole.store import close_store, open_store
 
 driver = get_driver()
 

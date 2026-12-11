@@ -11,7 +11,7 @@ from ..chat.groups import sessions  # noqa: E402
 from ..metrics import error_text  # noqa: E402
 from ..persona.growth import maintain_personas  # noqa: E402
 from ..persona.status import reload_diaries  # noqa: E402
-from ..webconsole_store import now_ms, record_maintenance  # noqa: E402
+from ..webconsole.store import now_ms, record_maintenance  # noqa: E402
 from .digest import digest_group_notes, digest_user_profiles  # noqa: E402
 from .threads import drop_forgotten  # noqa: E402
 from .vector import maintain_memories  # noqa: E402

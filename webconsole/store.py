@@ -1,6 +1,6 @@
 """写进 WebConsole 库的历史：LLM 请求、看群决策、每日整理，以及 WARNING 起的日志。
 
-当前状态不在这里，由 WebConsole 拉 webconsole_api.py。表由 WebConsole 建，列的含义以它的 schema.sql 为准。
+当前状态不在这里，由 WebConsole 拉 webconsole/api.py。表由 WebConsole 建，列的含义以它的 schema.sql 为准。
 
 没有 WebConsole 时只在启动时打一条警告，之后什么都不做：监控不该拖垮聊天，也不该刷屏。
 写入用一个后台线程独占连接，因为 loguru sink 可能在任意线程里被调用（比如 to_thread 里打的 warning）。
@@ -16,8 +16,8 @@ from urllib.parse import quote
 
 from nonebot import logger
 
-from .config import get_app_settings
-from .metrics import error_text
+from ..config import get_app_settings
+from ..metrics import error_text
 
 TABLES = ("diagnostic_logs", "autochat_llm_calls", "autochat_looks", "autochat_maintenance_runs")
 SUMMARY_LIMIT = 2_000

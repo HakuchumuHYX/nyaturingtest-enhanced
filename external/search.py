@@ -5,7 +5,7 @@ from typing import Any
 
 from ..config import get_app_settings
 from ..metrics import error_text, log_event
-from ..webconsole_store import record_llm_call
+from ..webconsole.store import record_llm_call
 from .http_client import get_http_client
 
 

@@ -13,7 +13,7 @@ from .config import EndpointSettings, get_app_settings
 from .external.http_client import get_http_client
 from .metrics import error_text, log_event, record_token_usage
 from .prompts import JSON_SYSTEM_PROMPT
-from .webconsole_store import record_llm_call
+from .webconsole.store import record_llm_call
 
 
 @dataclass(frozen=True)
