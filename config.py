@@ -69,14 +69,18 @@ class WebSearchSettings:
 @dataclass(frozen=True)
 class ImageSettings:
     # model 留空就是不发照片：提示词里没有生图内容，也不查相册
-    # provider 只影响带定妆照的自拍：openai 走 images/edits；ark（火山方舟）没有 edits，走 generations
+    # provider 只影响带定妆照的自拍：openai 走 images/edits；ark（火山方舟）没有 edits，走 generations；
+    # google（AI Studio）走 Gemini 原生 generateContent，文生图和图生图同一个端点，定妆照作 inline_data
     provider: str
     api_key: str
     base_url: str
     model: str
     quality: str
+    # openai 是像素串，ark 是 1K/1.5K/2K 档位，google 是 imageSize 档位（1K/2K/4K/8K）
     size: str
-    # 上游私有参数原样透传，例如方舟的 watermark、response_format、output_format
+    # 只对 google 有效：画幅比例，如 3:4、16:9；留空则文生图由模型自选，图生图保留输入图比例
+    aspect_ratio: str
+    # 上游私有参数原样透传，例如方舟的 watermark、response_format、output_format；google 合并进 generationConfig
     extra_body: dict[str, Any]
     timeout: float
 
@@ -151,6 +155,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "quality": "medium",
         # 留空不传；方舟按档位填 1K / 1.5K / 2K 时只定总像素，宽高比由模型看提示词定
         "size": "",
+        # 只有 google 用：画幅比例，留空则由模型自选
+        "aspect_ratio": "",
         "extra_body": {},
         # 经 cpa 反代时超过约 120s 会被 Cloudflare 以 524 断开，再多等没有意义
         "timeout": 130,
@@ -199,8 +205,10 @@ def build_settings(config: dict[str, Any]) -> AppSettings:
     rerank = cfg["rerank"]
     web_search = cfg["web_search"]
     image = cfg["image"]
-    if image["provider"] not in ("openai", "ark"):
-        raise RuntimeError(f"image.provider 只能是 openai 或 ark: {image['provider']!r}")
+    if image["provider"] not in ("openai", "ark", "google"):
+        raise RuntimeError(
+            f"image.provider 只能是 openai、ark 或 google: {image['provider']!r}"
+        )
     return AppSettings(
         chat=_endpoint(cfg, "chat"),
         feedback=_endpoint(cfg, "feedback"),
@@ -231,6 +239,7 @@ def build_settings(config: dict[str, Any]) -> AppSettings:
             model=str(image["model"] or ""),
             quality=str(image["quality"] or ""),
             size=str(image["size"] or ""),
+            aspect_ratio=str(image["aspect_ratio"] or ""),
             extra_body=dict(image["extra_body"]),
             timeout=float(image["timeout"]),
         ),

@@ -390,14 +390,107 @@ class ImageResult:
     error: str = ""
 
 
+class ImageBlockedError(RuntimeError):
+    """上游因为内容审核拒绝出图。openai 是 400，google 是 400 或压根没出图。"""
+
+
 _image_client: AsyncOpenAI | None = None
 # 出图动辄几十秒，全局限 2 张，一个群卡住不至于把上游占满
 _IMAGE_SEMAPHORE = asyncio.Semaphore(2)
 
 
+def _google_error_message(response: httpx.Response) -> str:
+    try:
+        error = response.json().get("error") or {}
+    except ValueError:
+        return response.text[:200]
+    return str(error.get("message") or response.text[:200])
+
+
+async def _request_image_google(prompt: str, reference: bytes | None) -> bytes:
+    """Gemini 原生 generateContent 出图。
+
+    文生图和图生图是同一个端点：定妆照作 inline_data part 追加在提示词后面。
+    图片直接以 base64 回来，不用再走 URL 下载。
+    """
+    settings = get_app_settings().image
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if reference is not None:
+        parts.append(
+            {
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": base64.b64encode(reference).decode(),
+                }
+            }
+        )
+    image_config: dict[str, Any] = {}
+    if settings.size:
+        image_config["imageSize"] = settings.size
+    if settings.aspect_ratio:
+        image_config["aspectRatio"] = settings.aspect_ratio
+    generation_config: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
+    extra = dict(settings.extra_body)
+    # extra_body 里的 imageConfig 与配置项合并，不整体覆盖
+    extra_image = extra.pop("imageConfig", None)
+    generation_config.update(extra)
+    if extra_image:
+        image_config.update(extra_image)
+    if image_config:
+        generation_config["imageConfig"] = image_config
+
+    body = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": generation_config,
+    }
+    url = f"{settings.base_url}/models/{settings.model}:generateContent"
+    response = await get_http_client().post(
+        url,
+        json=body,
+        headers={"x-goog-api-key": settings.api_key},
+        timeout=settings.timeout,
+    )
+    if response.status_code >= 400:
+        message = _google_error_message(response)
+        if response.status_code == 400:
+            # 400 里审核拒绝和参数写错分不出来，和方舟一样当 blocked
+            raise ImageBlockedError(message)
+        raise RuntimeError(message)
+
+    payload = response.json()
+    for candidate in payload.get("candidates") or []:
+        for part in (candidate.get("content") or {}).get("parts") or []:
+            inline = part.get("inlineData") or part.get("inline_data") or {}
+            if inline.get("data"):
+                return base64.b64decode(inline["data"])
+
+    # 请求成功但没出图：多半被内容策略拦了
+    details = []
+    block_reason = (payload.get("promptFeedback") or {}).get("blockReason")
+    if block_reason:
+        details.append(f"blockReason={block_reason}")
+    finish_reason = next(
+        (
+            candidate.get("finishReason")
+            for candidate in payload.get("candidates") or []
+            if candidate.get("finishReason")
+        ),
+        None,
+    )
+    if finish_reason:
+        details.append(f"finishReason={finish_reason}")
+    message = "上游没有返回图片"
+    if details:
+        message += "：" + "，".join(details)
+    raise ImageBlockedError(message)
+
+
 async def _request_image(prompt: str, reference: bytes | None) -> bytes:
     global _image_client
     settings = get_app_settings().image
+    if settings.provider == "google":
+        # Gemini 图片模型不走 OpenAI 兼容层，没有 images API 这条路
+        return await _request_image_google(prompt, reference)
     if _image_client is None:
         _image_client = AsyncOpenAI(
             api_key=settings.api_key,
@@ -440,8 +533,8 @@ async def _request_image(prompt: str, reference: bytes | None) -> bytes:
 
 
 async def generate_image(prompt: str, reference: bytes | None, *, session_id: str) -> ImageResult:
-    """没有参考图走 images/generations；有参考图时 openai 走 images/edits，ark 仍走 generations。
-    不抛异常，结果分 ok / blocked / failed。"""
+    """没有参考图走 images/generations；有参考图时 openai 走 images/edits，ark 仍走 generations，
+    google 走 Gemini 的 generateContent（参考图作 inline_data）。不抛异常，结果分 ok / blocked / failed。"""
 
     model = get_app_settings().image.model
     started = time.perf_counter()
@@ -450,7 +543,11 @@ async def generate_image(prompt: str, reference: bytes | None, *, session_id: st
             image = await _request_image(prompt, reference)
     except Exception as e:
         latency_ms = int((time.perf_counter() - started) * 1000)
-        outcome = "blocked" if isinstance(e, BadRequestError) else "failed"
+        outcome = (
+            "blocked"
+            if isinstance(e, (BadRequestError, ImageBlockedError))
+            else "failed"
+        )
         record_llm_call("image", model, session_id, False, latency_ms, type(e).__name__)
         return ImageResult(outcome, error=error_text(e)[:300])
     latency_ms = int((time.perf_counter() - started) * 1000)

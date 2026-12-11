@@ -49,6 +49,7 @@
         "model": "",
         "quality": "medium",
         "size": "",
+        "aspect_ratio": "",
         "extra_body": {},
         "timeout": 130
     },
