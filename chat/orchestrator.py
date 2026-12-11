@@ -8,7 +8,8 @@ from datetime import datetime, timedelta
 from nonebot import logger
 
 from ..config import get_app_settings
-from ..llm import chat_client, feedback_client, web_search
+from ..external.search import web_search
+from ..llm import chat_client, feedback_client
 from ..memory.candidates import save_memory_candidates
 from ..memory.threads import close_threads, open_threads, recommend_since, thread_items
 from ..memory.vector import (

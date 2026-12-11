@@ -14,7 +14,9 @@ from datetime import date, datetime, timedelta
 from nonebot import logger
 
 from ..config import get_app_settings
-from ..llm import background_client, weather_on, web_search
+from ..external.search import web_search
+from ..external.weather import weather_on
+from ..llm import background_client
 from ..messages.message import is_action_text
 from ..prompts import (
     FEED_ITEMS,

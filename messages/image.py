@@ -14,7 +14,8 @@ from nonebot.utils import run_sync
 from PIL import Image
 
 from ..config import IMAGE_CACHE_DIR
-from ..llm import VisionInput, background_client, get_http_client
+from ..external.http_client import get_http_client
+from ..llm import VisionInput, background_client
 from ..metrics import error_text, log_event
 from ..prompts import (
     STICKER_TAGS,

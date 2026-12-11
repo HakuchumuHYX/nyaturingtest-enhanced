@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import re
 import time
@@ -8,9 +7,10 @@ from typing import Any
 
 import httpx
 from nonebot import logger
-from openai import APIConnectionError, APITimeoutError, AsyncOpenAI, BadRequestError
+from openai import APIConnectionError, APITimeoutError, AsyncOpenAI
 
 from .config import EndpointSettings, get_app_settings
+from .external.http_client import get_http_client
 from .metrics import error_text, log_event, record_token_usage
 from .prompts import JSON_SYSTEM_PROMPT
 from .webconsole_store import record_llm_call
@@ -35,30 +35,6 @@ class VisionInput:
             },
             {"type": "image_url", "image_url": {"url": self.data_url}},
         ]
-
-
-_HTTP_CLIENT: httpx.AsyncClient | None = None
-
-
-def get_http_client() -> httpx.AsyncClient:
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is None:
-        _HTTP_CLIENT = httpx.AsyncClient(
-            timeout=30.0,
-            limits=httpx.Limits(
-                max_keepalive_connections=50,
-                max_connections=100,
-            ),
-        )
-    return _HTTP_CLIENT
-
-
-async def close_http_client() -> None:
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is not None:
-        await _HTTP_CLIENT.aclose()
-        _HTTP_CLIENT = None
-        logger.info("全局 HTTP 客户端已关闭")
 
 
 @dataclass
@@ -108,6 +84,30 @@ def _classify_exception(exc: Exception) -> str:
     if status_code >= 500:
         return "server_error"
     return "api_error"
+
+
+def _parse_json_object(text: str) -> dict | None:
+    """从模型输出里取出 JSON 对象：去掉 <think> 和代码块标记，解析失败再用 json_repair 修一次。"""
+
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL)
+    if match:
+        text = match.group(1)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end < start:
+        return None
+    payload = text[start : end + 1]
+    try:
+        parsed = json.loads(payload)
+    except json.JSONDecodeError:
+        try:
+            from json_repair import repair_json
+
+            parsed = repair_json(payload, return_objects=True)
+        except Exception as e:
+            logger.warning(f"json_repair 失败: {error_text(e)}")
+            return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 class LLMClient:
@@ -242,338 +242,3 @@ class LLMClient:
 chat_client = LLMClient("chat", get_app_settings().chat)
 feedback_client = LLMClient("feedback", get_app_settings().feedback)
 background_client = LLMClient("background", get_app_settings().background)
-
-WEB_SEARCH_COUNT = 5
-WEB_RESULT_CHARS = 400
-
-
-async def web_search(query: str, ori_question: str, *, session_id: str) -> list[str]:
-    """DeepSeek Search，每条结果一行「标题（站点，日期）：摘要」；失败当没搜到，Chat 照常回。"""
-
-    settings = get_app_settings().web_search
-    body: dict[str, Any] = {"query": query[:128], "count": WEB_SEARCH_COUNT}
-    # 原问题帮它给结果排序；接口限 128 字
-    if ori_question:
-        body["ori_question"] = ori_question[:128]
-    started = time.perf_counter()
-    try:
-        response = await get_http_client().post(
-            f"{settings.base_url}/search",
-            headers={"Authorization": f"Bearer {settings.api_key}"},
-            json=body,
-            timeout=settings.timeout,
-        )
-        response.raise_for_status()
-        results = response.json()["results"]
-    except Exception as e:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        record_llm_call("web_search", "search", session_id, False, latency_ms, type(e).__name__)
-        log_event(
-            "web_search_failed",
-            "WARNING",
-            session_id=session_id,
-            query=query,
-            error=error_text(e)[:200],
-        )
-        return []
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    record_llm_call("web_search", "search", session_id, True, latency_ms)
-    log_event(
-        "web_search",
-        session_id=session_id,
-        query=query,
-        latency_ms=latency_ms,
-        results=len(results),
-        top_score=round(results[0]["rerank_score"], 2) if results else None,
-    )
-    lines = []
-    for item in results:
-        date = (item.get("date") or "")[:10] or "日期不明"
-        text = " ".join((item.get("summary") or item.get("snippet") or "").split())
-        lines.append(
-            f"{item.get('title') or ''}（{item.get('site_name') or ''}，{date}）："
-            f"{text[:WEB_RESULT_CHARS]}"
-        )
-    return lines
-
-
-# Open-Meteo：免费、不要 key；按坐标取，城市和坐标由状态模型给（它的按名查坐标常落错地方）
-WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
-WEATHER_TIMEOUT = 10.0
-WEATHER_CACHE_SECONDS = 1800
-_WMO_CODES = {
-    0: "晴", 1: "晴间多云", 2: "多云", 3: "阴", 45: "雾", 48: "雾",
-    51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻雨", 57: "冻雨",
-    61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨",
-    71: "小雪", 73: "中雪", 75: "大雪", 77: "小雪", 80: "阵雨", 81: "阵雨", 82: "强阵雨",
-    85: "阵雪", 86: "阵雪", 95: "雷阵雨", 96: "雷阵雨伴冰雹", 99: "雷阵雨伴冰雹",
-}
-_weather_cache: dict[tuple[float, float], tuple[float, dict]] = {}
-
-
-async def _fetch_weather(lat: float, lon: float) -> dict | None:
-    """当前天气和昨天到明天的逐日天气；失败返回 None。"""
-
-    key = (round(lat, 1), round(lon, 1))
-    cached = _weather_cache.get(key)
-    if cached is not None and time.monotonic() - cached[0] < WEATHER_CACHE_SECONDS:
-        return cached[1]
-    try:
-        response = await get_http_client().get(
-            WEATHER_URL,
-            params={
-                "latitude": key[0],
-                "longitude": key[1],
-                "current": "temperature_2m,apparent_temperature,weather_code",
-                "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max",
-                "timezone": "auto",
-                "past_days": 1,
-                "forecast_days": 2,
-            },
-            timeout=WEATHER_TIMEOUT,
-        )
-        response.raise_for_status()
-        data = response.json()
-    except Exception as e:
-        log_event("weather_failed", "WARNING", lat=lat, lon=lon, error=error_text(e)[:200])
-        return None
-    _weather_cache[key] = (time.monotonic(), data)
-    return data
-
-
-def _day_weather(daily: dict, day: str) -> str:
-    if day not in daily["time"]:
-        return ""
-    index = daily["time"].index(day)
-    text = (
-        f"{round(daily['temperature_2m_min'][index])}～{round(daily['temperature_2m_max'][index])}°C "
-        f"{_WMO_CODES.get(daily['weather_code'][index], '')}"
-    )
-    rain = daily["precipitation_probability_max"][index]
-    if rain:
-        text += f"（降水概率 {rain}%）"
-    return text
-
-
-async def weather_now(city: str, lat: float, lon: float) -> str:
-    """「北京，现在 9°C 晴，体感 6°C；今天 3～12°C 晴；明天 …」；取不到返回空串。"""
-
-    data = await _fetch_weather(lat, lon)
-    if data is None:
-        return ""
-    current, daily = data["current"], data["daily"]
-    # timezone=auto 时日期是当地的；去外地时用当地的「今天」
-    today = current["time"][:10]
-    tomorrow = daily["time"][-1]
-    return (
-        f"{city}，现在 {round(current['temperature_2m'])}°C {_WMO_CODES.get(current['weather_code'], '')}，"
-        f"体感 {round(current['apparent_temperature'])}°C；今天 {_day_weather(daily, today)}；"
-        f"明天 {_day_weather(daily, tomorrow)}"
-    )
-
-
-async def weather_on(city: str, lat: float, lon: float, day: str) -> str:
-    """「北京 3～12°C 晴」，给日记用；day 是 YYYY-MM-DD，只有昨天到明天取得到，取不到返回空串。"""
-
-    data = await _fetch_weather(lat, lon)
-    if data is None:
-        return ""
-    text = _day_weather(data["daily"], day)
-    return f"{city} {text}" if text else ""
-
-
-@dataclass(frozen=True)
-class ImageResult:
-    # ok / blocked（上游拒绝这条请求，多半是内容审核）/ failed（超时、上游故障）
-    outcome: str
-    image: bytes = field(default=b"", repr=False)
-    error: str = ""
-
-
-class ImageBlockedError(RuntimeError):
-    """上游因为内容审核拒绝出图。openai 是 400，google 是 400 或压根没出图。"""
-
-
-_image_client: AsyncOpenAI | None = None
-# 出图动辄几十秒，全局限 2 张，一个群卡住不至于把上游占满
-_IMAGE_SEMAPHORE = asyncio.Semaphore(2)
-
-
-def _google_error_message(response: httpx.Response) -> str:
-    try:
-        error = response.json().get("error") or {}
-    except ValueError:
-        return response.text[:200]
-    return str(error.get("message") or response.text[:200])
-
-
-async def _request_image_google(prompt: str, reference: bytes | None) -> bytes:
-    """Gemini 原生 generateContent 出图。
-
-    文生图和图生图是同一个端点：定妆照作 inline_data part 追加在提示词后面。
-    图片直接以 base64 回来，不用再走 URL 下载。
-    """
-    settings = get_app_settings().image
-    parts: list[dict[str, Any]] = [{"text": prompt}]
-    if reference is not None:
-        parts.append(
-            {
-                "inline_data": {
-                    "mime_type": "image/jpeg",
-                    "data": base64.b64encode(reference).decode(),
-                }
-            }
-        )
-    image_config: dict[str, Any] = {}
-    if settings.size:
-        image_config["imageSize"] = settings.size
-    if settings.aspect_ratio:
-        image_config["aspectRatio"] = settings.aspect_ratio
-    generation_config: dict[str, Any] = {"responseModalities": ["TEXT", "IMAGE"]}
-    extra = dict(settings.extra_body)
-    # extra_body 里的 imageConfig 与配置项合并，不整体覆盖
-    extra_image = extra.pop("imageConfig", None)
-    generation_config.update(extra)
-    if extra_image:
-        image_config.update(extra_image)
-    if image_config:
-        generation_config["imageConfig"] = image_config
-
-    body = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": generation_config,
-    }
-    url = f"{settings.base_url}/models/{settings.model}:generateContent"
-    response = await get_http_client().post(
-        url,
-        json=body,
-        headers={"x-goog-api-key": settings.api_key},
-        timeout=settings.timeout,
-    )
-    if response.status_code >= 400:
-        message = _google_error_message(response)
-        if response.status_code == 400:
-            # 400 里审核拒绝和参数写错分不出来，和方舟一样当 blocked
-            raise ImageBlockedError(message)
-        raise RuntimeError(message)
-
-    payload = response.json()
-    for candidate in payload.get("candidates") or []:
-        for part in (candidate.get("content") or {}).get("parts") or []:
-            inline = part.get("inlineData") or part.get("inline_data") or {}
-            if inline.get("data"):
-                return base64.b64decode(inline["data"])
-
-    # 请求成功但没出图：多半被内容策略拦了
-    details = []
-    block_reason = (payload.get("promptFeedback") or {}).get("blockReason")
-    if block_reason:
-        details.append(f"blockReason={block_reason}")
-    finish_reason = next(
-        (
-            candidate.get("finishReason")
-            for candidate in payload.get("candidates") or []
-            if candidate.get("finishReason")
-        ),
-        None,
-    )
-    if finish_reason:
-        details.append(f"finishReason={finish_reason}")
-    message = "上游没有返回图片"
-    if details:
-        message += "：" + "，".join(details)
-    raise ImageBlockedError(message)
-
-
-async def _request_image(prompt: str, reference: bytes | None) -> bytes:
-    global _image_client
-    settings = get_app_settings().image
-    if settings.provider == "google":
-        # Gemini 图片模型不走 OpenAI 兼容层，没有 images API 这条路
-        return await _request_image_google(prompt, reference)
-    if _image_client is None:
-        _image_client = AsyncOpenAI(
-            api_key=settings.api_key,
-            base_url=settings.base_url,
-            http_client=get_http_client(),
-            # 超时的请求上游可能还在出图，重试会重复出图
-            max_retries=0,
-        )
-    options: dict[str, Any] = {
-        "model": settings.model,
-        "prompt": prompt,
-        "n": 1,
-        "timeout": settings.timeout,
-    }
-    if settings.quality:
-        options["quality"] = settings.quality
-    if settings.size:
-        options["size"] = settings.size
-    extra_body = dict(settings.extra_body)
-    if reference is None:
-        response = await _image_client.images.generate(extra_body=extra_body, **options)
-    elif settings.provider == "ark":
-        # 方舟没有 images/edits，参考图以 data URL 放进 generations 的 image 字段
-        extra_body["image"] = "data:image/jpeg;base64," + base64.b64encode(reference).decode()
-        response = await _image_client.images.generate(extra_body=extra_body, **options)
-    else:
-        response = await _image_client.images.edit(
-            image=("portrait.jpg", reference, "image/jpeg"), extra_body=extra_body, **options
-        )
-    if not response.data:
-        raise ValueError("上游没有返回图片")
-    item = response.data[0]
-    if item.b64_json:
-        return base64.b64decode(item.b64_json)
-    if not item.url:
-        raise ValueError("上游返回的图片既没有数据也没有地址")
-    download = await get_http_client().get(item.url, timeout=settings.timeout)
-    download.raise_for_status()
-    return download.content
-
-
-async def generate_image(prompt: str, reference: bytes | None, *, session_id: str) -> ImageResult:
-    """没有参考图走 images/generations；有参考图时 openai 走 images/edits，ark 仍走 generations，
-    google 走 Gemini 的 generateContent（参考图作 inline_data）。不抛异常，结果分 ok / blocked / failed。"""
-
-    model = get_app_settings().image.model
-    started = time.perf_counter()
-    try:
-        async with _IMAGE_SEMAPHORE:
-            image = await _request_image(prompt, reference)
-    except Exception as e:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        outcome = (
-            "blocked"
-            if isinstance(e, (BadRequestError, ImageBlockedError))
-            else "failed"
-        )
-        record_llm_call("image", model, session_id, False, latency_ms, type(e).__name__)
-        return ImageResult(outcome, error=error_text(e)[:300])
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    record_llm_call("image", model, session_id, True, latency_ms)
-    return ImageResult("ok", image)
-
-
-def _parse_json_object(text: str) -> dict | None:
-    """从模型输出里取出 JSON 对象：去掉 <think> 和代码块标记，解析失败再用 json_repair 修一次。"""
-
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL)
-    if match:
-        text = match.group(1)
-    start, end = text.find("{"), text.rfind("}")
-    if start == -1 or end < start:
-        return None
-    payload = text[start : end + 1]
-    try:
-        parsed = json.loads(payload)
-    except json.JSONDecodeError:
-        try:
-            from json_repair import repair_json
-
-            parsed = repair_json(payload, return_objects=True)
-        except Exception as e:
-            logger.warning(f"json_repair 失败: {error_text(e)}")
-            return None
-    return parsed if isinstance(parsed, dict) else None

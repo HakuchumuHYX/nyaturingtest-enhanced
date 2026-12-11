@@ -3,7 +3,7 @@ import asyncio
 from nonebot import logger
 from tortoise import Tortoise
 
-from ..llm import close_http_client
+from ..external.http_client import close_http_client
 from ..memory.vector import close_clients
 from ..metrics import drain_usage_tasks, error_text
 from ..storage.db import disable_group, enable_group, load_enabled_group_ids

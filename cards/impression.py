@@ -7,7 +7,7 @@ from pathlib import Path
 
 from nonebot import logger
 
-from ..llm import get_http_client
+from ..external.http_client import get_http_client
 from ..memory.query import Impression
 from ..metrics import error_text
 from .browser import screenshot

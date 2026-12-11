@@ -16,7 +16,8 @@ from nonebot.utils import run_sync
 from PIL import Image
 
 from ..config import PRESET_DIR, get_app_settings, get_data_dir
-from ..llm import VisionInput, background_client, generate_image
+from ..external.imagen import generate_image
+from ..llm import VisionInput, background_client
 from ..memory.vector import embed_texts, rerank
 from ..metrics import error_text, log_event
 from ..prompts import RolePreset, get_photo_request, get_photo_rewrite_prompt
