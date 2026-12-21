@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -669,12 +670,26 @@ func Wallpaper(path string, fields map[string]string) error {
 	return nil
 }
 
-func Render(ctx context.Context, browserPath, page string, values map[string]string) ([]byte, error) {
-	source, err := pages.ReadFile(page + ".html")
-	if err != nil {
-		return nil, err
+// 同时有多张卡片在渲染时共用一个 Chromium，最后一个渲染结束后关闭，空闲时不保留浏览器进程。
+type sharedBrowser struct {
+	root      context.Context
+	closeRoot context.CancelFunc
+	stop      context.CancelFunc
+	users     int
+}
+
+var (
+	renderMu      sync.Mutex
+	renderBrowser *sharedBrowser
+)
+
+func acquireBrowser(ctx context.Context, browserPath string) (*sharedBrowser, error) {
+	renderMu.Lock()
+	defer renderMu.Unlock()
+	if renderBrowser != nil {
+		renderBrowser.users++
+		return renderBrowser, nil
 	}
-	text := field.ReplaceAllStringFunc(string(source), func(key string) string { return values[key[2:len(key)-2]] })
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	if browserPath != "" {
 		paths, err := filepath.Glob(filepath.Join(browserPath, "chromium-*", "chrome-linux*", "chrome"))
@@ -686,8 +701,42 @@ func Render(ctx context.Context, browserPath, page string, values map[string]str
 		}
 	}
 	allocator, stop := chromedp.NewExecAllocator(ctx, opts...)
-	defer stop()
-	tab, closeTab := chromedp.NewContext(allocator)
+	root, closeRoot := chromedp.NewContext(allocator)
+	if _, err := chromedp.Run(root, chromedp.Title()); err != nil {
+		closeRoot()
+		stop()
+		return nil, err
+	}
+	renderBrowser = &sharedBrowser{root: root, closeRoot: closeRoot, stop: stop, users: 1}
+	return renderBrowser, nil
+}
+
+func (b *sharedBrowser) release() {
+	renderMu.Lock()
+	b.users--
+	last := b.users == 0
+	if last {
+		renderBrowser = nil
+	}
+	renderMu.Unlock()
+	if last {
+		b.closeRoot()
+		b.stop()
+	}
+}
+
+func Render(ctx context.Context, browserPath, page string, values map[string]string) ([]byte, error) {
+	source, err := pages.ReadFile(page + ".html")
+	if err != nil {
+		return nil, err
+	}
+	text := field.ReplaceAllStringFunc(string(source), func(key string) string { return values[key[2:len(key)-2]] })
+	browser, err := acquireBrowser(ctx, browserPath)
+	if err != nil {
+		return nil, err
+	}
+	defer browser.release()
+	tab, closeTab := chromedp.NewContext(browser.root)
 	defer closeTab()
 	deadline, cancel := context.WithTimeout(tab, 30*time.Second)
 	defer cancel()
