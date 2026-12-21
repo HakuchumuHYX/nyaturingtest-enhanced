@@ -3,19 +3,21 @@ package chat
 import (
 	"errors"
 	"log"
+	"maps"
 	"slices"
 	"time"
 	"unicode/utf8"
 
+	"github.com/tidwall/gjson"
+
 	"autochat/plugins/nyaturingtest/messages"
-	"autochat/plugins/nyaturingtest/persona"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (s *Session) missedEpisodes(after time.Time) ([]string, error) {
 	rows, err := s.DB.QueryContext(s.ctx, `SELECT content FROM nyabot_memories
-  WHERE session_id=? AND category='episode' AND created_at>? ORDER BY created_at DESC`, s.ID, storage.Stamp(after))
+		WHERE session_id=? AND category='episode' AND created_at>? ORDER BY created_at DESC,id DESC`, s.ID, storage.Stamp(after))
 	if err != nil {
 		return nil, err
 	}
@@ -35,47 +37,54 @@ func (s *Session) missedEpisodes(after time.Time) ([]string, error) {
 	return kept, rows.Err()
 }
 
-func (s *Session) climb(self int64, history []messages.Message, previousLook time.Time) error {
-	var recent []messages.Message
-	for start := 0; start < len(history); {
-		end, chars := start, 0
-		for end < len(history) && end-start < 60 {
-			chars += utf8.RuneCountInString(history[end].Content)
-			if chars > 6000 && end > start {
-				break
-			}
-			end++
+func (s *Session) correct(feedback gjson.Result, batch []messages.Message, refs map[string]string) {
+	if feedback.Get("corrections.#").Int() == 0 {
+		return
+	}
+	// source 下标只指向本批，短期上下文仅用于补全名片。
+	s.mu.Lock()
+	context := slices.Concat(s.history, batch)
+	s.mu.Unlock()
+	known := map[string]string{}
+	for _, m := range context {
+		maps.Copy(known, m.Mentions)
+	}
+	delete(known, "")
+	for _, m := range context {
+		if m.User != "" {
+			known[m.User] = m.Name
 		}
-		batch := history[start:end]
-		state := s.Snapshot()
-		status, err := persona.Load(s.DB, state.Preset)
-		if err != nil {
+	}
+	sources := slices.Clone(batch)
+	s.spawn(func() {
+		if err := s.index.Correct(s.ctx, feedback, sources, s.Role.Name, refs, known); err != nil {
+			log.Printf("记忆更正失败: %v", err)
+		}
+	})
+}
+
+func (s *Session) climb(self int64, after, before, previousLook time.Time) error {
+	var recent []messages.Message
+	for {
+		batch, err := storage.MessageBatch(s.ctx, s.DB, s.ID, storage.Stamp(after), storage.Stamp(before), 60, 6000)
+		if err != nil || len(batch) == 0 {
 			return err
 		}
-		current := status.Current()
-		if current.Get("mode").Str == "away" {
-			return errors.New("爬楼暂停：角色已离开")
-		}
+		state := s.Snapshot()
 		fields := s.inputs(state, recent, batch, time.Now())
-		fields["now"] = status.DescribeNow(previousLook)
-		result, threads, refs, err := s.askFeedback(self, state, batch, fields, false)
+		result, _, refs, err := s.askFeedback(self, state, batch, fields, false, previousLook)
 		if err != nil {
-			if threads.Items == nil {
-				return err
-			}
-			log.Printf("climb 跳过失败批次: %v", err)
+			return err
 		}
 		valid, err := s.apply(batch, result, true, false)
 		if err != nil {
 			return err
 		}
-		if valid {
-			if err := s.index.Correct(s.ctx, result, batch, s.Role.Name, refs); err != nil {
-				log.Print(err)
-			}
+		if !valid {
+			return errors.New("爬楼反馈无效，保留本批进度")
 		}
+		s.correct(result, batch, refs)
 		recent = batch[max(0, len(batch)-20):]
-		start = end
+		after = batch[len(batch)-1].Time
 	}
-	return nil
 }

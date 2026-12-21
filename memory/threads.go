@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -46,7 +45,7 @@ func OpenThreads(db *sql.DB, group string, batch []messages.Message, all bool) (
 	}
 	now := storage.Stamp(time.Now())
 	rows, err := db.Query(`SELECT id,kind,user_id,user_name,content,coalesce(due,''),substr(created_at,1,10)
-		FROM nyabot_threads WHERE session_id=? AND forget_at>? AND (? OR ask_from<=?) ORDER BY CASE WHEN ? THEN created_at ELSE forget_at END`, group, now, all, now, all)
+		FROM nyabot_threads WHERE session_id=? AND forget_at>? AND (? OR ask_from<=?) ORDER BY CASE WHEN ? THEN created_at ELSE forget_at END,id`, group, now, all, now, all)
 	if err != nil {
 		return out, err
 	}
@@ -94,7 +93,7 @@ func threadDates(kind, due string, said time.Time) (string, time.Time, time.Time
 	day := time.Date(said.Year(), said.Month(), said.Day(), 0, 0, 0, 0, time.Local)
 	if due != "" && kind != "state" {
 		for year := said.Year(); year <= said.Year()+1; year++ {
-			t, err := time.ParseInLocation(time.DateOnly, fmt.Sprintf("%04d-%s", year, due), time.Local)
+			t, err := time.ParseInLocation("2006-1-2", fmt.Sprintf("%04d-%s", year, due), time.Local)
 			if err != nil {
 				log.Print(err)
 				break
@@ -130,7 +129,7 @@ func addThreads(tx *sql.Tx, group, bot string, batch []messages.Message, items g
 	}
 	names := map[string]string{}
 	for _, m := range batch {
-		if m.Name != bot && m.User != messages.GroupBot {
+		if m.User != "" && m.Name != bot && m.User != messages.GroupBot {
 			names[m.User] = m.Name
 		}
 	}
@@ -143,24 +142,18 @@ func addThreads(tx *sql.Tx, group, bot string, batch []messages.Message, items g
 		user := strings.TrimSpace(v.Get("user_id").String())
 		if kind == "group" {
 			user = ""
-		} else if names[user] == "" {
+		} else if _, ok := names[user]; !ok {
 			continue
 		}
 		said := src[0].Time
-		due, ask, forget := threadDates(kind, v.Get("due").Str, said)
+		due, ask, forget := threadDates(kind, strings.TrimSpace(v.Get("due").Str), said)
 		if kind == "group" && due == "" {
 			continue
-		}
-		var ids []string
-		for _, m := range src {
-			if !slices.Contains(ids, m.ID) {
-				ids = append(ids, m.ID)
-			}
 		}
 		_, err := tx.Exec(`INSERT INTO nyabot_threads(id,kind,user_id,user_name,content,due,ask_from,forget_at,
 			source_msg_ids,created_at,session_id) VALUES(?,?,?,?,?,nullif(?,''),?,?,?,?,?)`,
 			uuid.NewString(), kind, user, names[user], text, due, storage.Stamp(ask), storage.Stamp(forget),
-			strings.Join(ids, " "), storage.Stamp(said), group)
+			sourceIDs(src), storage.Stamp(time.Now()), group)
 		if err != nil {
 			return err
 		}

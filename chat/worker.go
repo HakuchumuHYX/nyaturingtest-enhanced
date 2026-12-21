@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-
 	"regexp"
 	"slices"
 	"strconv"
@@ -78,7 +77,21 @@ func share(history []messages.Message, name string, now time.Time) float64 {
 	return float64(turns) / float64(max(1, turns+others))
 }
 
-func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool) (gjson.Result, memory.Threads, map[string]string, error) {
+func (s *Session) statusFields(fields map[string]any, preset string, previousLook time.Time) (persona.Status, error) {
+	status, err := persona.Load(s.DB, preset)
+	if err != nil {
+		return status, err
+	}
+	if status.Current().Get("mode").Str == "away" {
+		return status, errors.New("角色已离开，暂停本轮看群")
+	}
+	fields["today"], _ = status.Lines()
+	fields["plan"] = status.Plan
+	fields["now"] = status.DescribeNow(previousLook)
+	return status, nil
+}
+
+func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool, previousLook time.Time) (gjson.Result, memory.Threads, map[string]string, error) {
 	threads, err := memory.OpenThreads(s.DB, s.ID, unread, false)
 	if err != nil {
 		return gjson.Result{}, memory.Threads{}, nil, err
@@ -95,6 +108,9 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 	args["react"] = s.facesPrompt(self)
 	if s.Settings.Search.Key != "" {
 		args["web_query_requirement"] = prompts.WebQueryRequirement
+	}
+	if _, err := s.statusFields(fields, state.Preset, previousLook); err != nil {
+		return gjson.Result{}, memory.Threads{}, nil, err
 	}
 	prompt, err := prompts.Dynamic(prompts.Feedback, prompts.FeedbackFields, fields, args)
 	if err != nil {
@@ -161,6 +177,10 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		}
 		start--
 	}
+	// 以时间记录已读进度，不能把同一时刻的消息拆给爬楼和未读两侧。
+	for start > 0 && start < len(history) && history[start-1].Time.UnixMicro() == history[start].Time.UnixMicro() {
+		start--
+	}
 	unread := history[start:]
 	if len(unread) == 0 {
 		return 0
@@ -188,21 +208,17 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if glancing {
 		after = state.Read
 	}
-	var skipped []messages.Message
-	if !after.IsZero() && (after.Before(state.Read) || start > 0 && history[start-1].Time.After(state.Read)) {
-		skipped, err = storage.Between(s.DB, s.ID, after, unread[0].Time)
+	var skipped int
+	before := unread[0].Time
+	if !after.IsZero() && after.Before(before) && (after.Before(state.Read) || start == 0 || history[start-1].Time.After(state.Read)) {
+		var calls []messages.Message
+		skipped, calls, err = storage.Missed(s.ctx, s.DB, s.ID, after, before, state.Read)
 		if err != nil {
 			log.Print(err)
 			return 0
 		}
+		unread = slices.Concat(calls, unread)
 	}
-	var calls []messages.Message
-	for _, m := range skipped {
-		if m.ToMe && m.Time.After(state.Read) {
-			calls = append(calls, m)
-		}
-	}
-	unread = slices.Concat(calls[max(0, len(calls)-5):], unread)
 	trigger, threshold, wait := s.decide(unread, now, state)
 	if trigger == "" {
 		return wait
@@ -212,38 +228,38 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if state.Read.After(previousLook) {
 		previousLook = state.Read
 	}
-	s.lastLook = now
 	s.mu.Unlock()
 	var missed []string
-	if len(skipped) > 0 {
+	if skipped > 0 {
 		missed, err = s.missedEpisodes(after)
 		if err != nil {
 			log.Print(err)
 			return 0
 		}
 	}
-	if !glancing && len(skipped) > 0 {
-		if err := s.climb(self, skipped, previousLook); err != nil {
+	if !glancing && skipped > 0 {
+		if err := s.climb(self, after, before, previousLook); err != nil {
 			log.Print(err)
 			return 0
 		}
 		state = s.Snapshot()
 	}
-	if len(skipped) > 0 {
+	if skipped > 0 {
 		s.refreshMessages(history[:start], unread, -1)
 	}
+	now = time.Now()
+	s.mu.Lock()
+	s.lastLook = now
+	s.mu.Unlock()
 	fields := s.inputs(state, history[:start], unread, now)
-	if len(skipped) > 0 {
-		line := fmt.Sprintf("这段一共 %d 条，你都翻过了", len(skipped))
+	if skipped > 0 {
+		line := fmt.Sprintf("这段一共 %d 条，你都翻过了", skipped)
 		if glancing {
-			line = fmt.Sprintf("中间还有 %d 条没细看", len(skipped))
+			line = fmt.Sprintf("中间还有 %d 条没细看", skipped)
 		}
 		fields["missed"] = append(missed, line)
 	}
-	fields["today"], _ = status.Lines()
-	fields["plan"] = status.Plan
-	fields["now"] = status.DescribeNow(previousLook)
-	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant")
+	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
 		log.Print(err)
 		if threads.Items == nil || s.ctx.Err() != nil {
@@ -260,14 +276,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	var willing any
 	focus := -1
 	if valid {
-		if feedback.Get("corrections.#").Int() > 0 {
-			sources := slices.Clone(unread)
-			s.spawn(func() {
-				if err := s.index.Correct(s.ctx, feedback, sources, s.Role.Name, refs); err != nil {
-					log.Printf("记忆更正失败: %v", err)
-				}
-			})
-		}
+		s.correct(feedback, unread, refs)
 		score := llm.Score(feedback.Get("willing"), 0)
 		willing = score
 		speak = score >= threshold
@@ -295,10 +304,9 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		return 0
 	}
 	state = s.Snapshot()
-	fields["diary"] = status.ChatDiary(threads.Since)
 	fields["summary"] = prompts.Limit(state.Summary, 1200)
 	fields["mood"] = Mood(state, false)
-	fields["weather"] = external.Weather(s.ctx, s.HTTP, current)
+
 	queries := memory.Queries(unread)
 	if summary := strings.TrimSpace(state.Summary); summary != "" {
 		queries = append(queries, summary)
@@ -358,6 +366,13 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 			log.Print(err)
 		}
 	}
+	status, err = s.statusFields(fields, state.Preset, previousLook)
+	if err != nil {
+		log.Print(err)
+		return 0
+	}
+	fields["diary"] = status.ChatDiary(threads.Since)
+	fields["weather"] = external.Weather(s.ctx, s.HTTP, status.Current())
 	if feed := status.RecentFeed(); len(feed) > 0 && len(queries) > 0 {
 		e := s.Settings.Rerank
 		ranks, err := memory.Rerank(s.ctx, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)

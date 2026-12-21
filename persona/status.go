@@ -282,10 +282,11 @@ func (t *Timeline) activity(ctx context.Context, preset, bot string, now time.Ti
 }
 
 type callsState struct {
-	lines   []string
-	asked   int
-	running bool
-	last    time.Time
+	decision sync.Mutex
+	lines    []string
+	asked    int
+	running  bool
+	last     time.Time
 }
 
 func (t *Timeline) Wait() { t.tasks.Wait() }
@@ -299,17 +300,23 @@ func (t *Timeline) CallCount(preset string) int {
 	return 0
 }
 
-func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []string) {
+// 同一预设的状态决策串行化，网络等待期间仍可登记新的呼叫。
+func (t *Timeline) callsFor(preset string) *callsState {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.calls == nil {
 		t.calls = map[string]*callsState{}
 	}
-	c := t.calls[state.Preset]
-	if c == nil {
-		c = &callsState{}
-		t.calls[state.Preset] = c
+	if t.calls[preset] == nil {
+		t.calls[preset] = &callsState{}
 	}
+	return t.calls[preset]
+}
+
+func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []string) {
+	c := t.callsFor(state.Preset)
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	c.lines = append(c.lines, lines...)
 	if c.running {
 		return
@@ -343,10 +350,15 @@ func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []st
 }
 
 func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.Preset, called bool) error {
+	c := t.callsFor(state.Preset)
+	c.decision.Lock()
+	defer c.decision.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var calls []string
 	if called {
 		t.mu.Lock()
-		c := t.calls[state.Preset]
 		calls = append(calls, c.lines...)
 		c.asked = len(c.lines)
 		c.last = time.Now()
@@ -461,8 +473,11 @@ func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gj
 		log.Print("状态无效，10 分钟后重新安排")
 	} else {
 		segment := map[string]any{"start": start, "source": source, "doing": prompts.Prefix(doing, 40), "mode": mode,
-			"sleep": sleep, "feeling": prompts.Prefix(strings.TrimSpace(data.Get("feeling").Str), 20), "city": city,
+			"sleep": sleep, "city": city,
 			"lat": lat, "lon": lon}
+		if feeling := strings.TrimSpace(data.Get("feeling").Str); feeling != "" {
+			segment["feeling"] = prompts.Prefix(feeling, 20)
+		}
 		encoded, err := json.Marshal(segment)
 		if err != nil {
 			return err

@@ -123,6 +123,7 @@ func Start(parent context.Context) (*Plugin, error) {
 		}
 	}
 	p.jobs.Start()
+	p.handlers.Go(p.tick)
 	log.Printf("nyaturingtest 已加载 %d 个启用群", len(p.sessions))
 	return p, nil
 }
@@ -153,27 +154,22 @@ func (p *Plugin) wakePreset(preset string) {
 
 func (p *Plugin) tick() {
 	p.mu.RLock()
-	groups := map[string][]*chat.Session{}
+	groups := map[string]*chat.Session{}
 	for _, s := range p.sessions {
 		if s.Role.Name != "" {
-			key := s.Snapshot().Preset
-			groups[key] = append(groups[key], s)
+			groups[s.Snapshot().Preset] = s
 		}
 	}
 	p.mu.RUnlock()
-	for preset, sessions := range groups {
-		old, err := persona.Load(p.DB, preset)
-		if err != nil {
-			log.Print(err)
-			continue
-		}
-		if old.Until.After(time.Now()) {
-			continue
-		}
-		if err := p.Timeline.Decide(p.ctx, sessions[0].Snapshot(), sessions[0].Role, false); err != nil {
-			log.Print(err)
-		}
+	var decisions sync.WaitGroup
+	for _, s := range groups {
+		decisions.Go(func() {
+			if err := p.Timeline.Decide(p.ctx, s.Snapshot(), s.Role, false); err != nil {
+				log.Print(err)
+			}
+		})
 	}
+	decisions.Wait()
 }
 
 func (p *Plugin) load() error {

@@ -1,10 +1,12 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"autochat/plugins/nyaturingtest/messages"
 )
@@ -96,24 +98,52 @@ func History(db sessionReader, group string, before time.Time, limit int) ([]mes
 	if err != nil {
 		return nil, err
 	}
-	items, err := readMessages(rows)
+	items, err := readMessages(rows, 0, 0)
 	slices.Reverse(items)
 	return items, err
 }
 
-func Between(db *sql.DB, group string, after, before time.Time) ([]messages.Message, error) {
-	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
-		FROM nyabot_global_messages WHERE session_id=? AND time>? AND time<? ORDER BY time,id`,
-		group, Stamp(after), Stamp(before))
+// 爬楼只预取条数和最近五次呼叫，正文等每批实际处理时再读。
+func Missed(ctx context.Context, db *sql.DB, group string, after, before, read time.Time) (int, []messages.Message, error) {
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT count(*) FROM nyabot_global_messages
+		WHERE session_id=? AND time>? AND time<?`, group, Stamp(after), Stamp(before)).Scan(&count)
+	if err != nil || count == 0 {
+		return count, nil, err
+	}
+	if read.After(after) {
+		after = read
+	}
+	rows, err := db.QueryContext(ctx, `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
+		FROM nyabot_global_messages WHERE session_id=? AND time>? AND time<? AND to_me=1
+		ORDER BY time DESC,id DESC LIMIT 5`, group, Stamp(after), Stamp(before))
+	if err != nil {
+		return 0, nil, err
+	}
+	calls, err := readMessages(rows, 0, 0)
+	slices.Reverse(calls)
+	return count, calls, err
+}
+
+func MessageBatch(ctx context.Context, db *sql.DB, group, after, before string, limit, chars int) ([]messages.Message, error) {
+	query := `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
+		FROM nyabot_global_messages WHERE session_id=? AND time>?`
+	args := []any{group, after}
+	if before != "" {
+		query += " AND time<?"
+		args = append(args, before)
+	}
+	rows, err := db.QueryContext(ctx, query+" ORDER BY time,id", args...)
 	if err != nil {
 		return nil, err
 	}
-	return readMessages(rows)
+	return readMessages(rows, limit, chars)
 }
 
-func readMessages(rows *sql.Rows) ([]messages.Message, error) {
+func readMessages(rows *sql.Rows, limit, chars int) ([]messages.Message, error) {
 	defer rows.Close()
 	var out []messages.Message
+	size := 0
 	for rows.Next() {
 		var m messages.Message
 		var stamp string
@@ -123,6 +153,14 @@ func readMessages(rows *sql.Rows) ([]messages.Message, error) {
 		parsed, err := ParseTime(stamp)
 		if err != nil {
 			return nil, err
+		}
+		// 进度只存时间，边界同一时刻的消息必须一起提交。
+		if chars > 0 {
+			size += utf8.RuneCountInString(m.Content)
+		}
+		full := limit > 0 && len(out) >= limit || chars > 0 && size > chars
+		if full && len(out) > 0 && !parsed.Equal(out[len(out)-1].Time) {
+			break
 		}
 		m.Time = parsed
 		m.OwnText = m.Content

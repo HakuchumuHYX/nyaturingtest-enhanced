@@ -97,7 +97,7 @@ func (s *Session) initiate(now time.Time) error {
 	}
 	fields["member_profiles"] = profiles
 	rows, err := s.DB.QueryContext(s.ctx, `SELECT coalesce(nullif(subject_user_name,''),'无'),date,content FROM nyabot_memories WHERE session_id=?
-		AND category!='impression' ORDER BY created_at DESC LIMIT 40`, s.ID)
+		AND category!='impression' ORDER BY created_at DESC,id DESC LIMIT 40`, s.ID)
 	if err != nil {
 		return err
 	}

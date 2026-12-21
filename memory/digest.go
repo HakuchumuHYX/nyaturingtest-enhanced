@@ -256,10 +256,30 @@ func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user 
 	if user != "" && !result.Get("impressions").IsArray() {
 		return false, fmt.Errorf("整理输出缺少 impressions")
 	}
-	err = storage.Write(index.DB, func(tx *sql.Tx) error {
-		if err := ctx.Err(); err != nil {
-			return err
+	var items []candidate
+	if user != "" {
+		seen := map[string]bool{}
+		count := 0
+		for _, v := range result.Get("impressions").Array() {
+			content := strings.TrimSpace(v.String())
+			if content == "" {
+				continue
+			}
+			count++
+			if count > 5 {
+				break
+			}
+			if seen[content] {
+				continue
+			}
+			seen[content] = true
+			items = append(items, candidate{record: record{
+				id: uuid.NewString(), content: content, category: "impression",
+				subject: user, name: m.name, participants: []string{user}, confidence: .8, importance: .5,
+			}})
 		}
+	}
+	err = index.Save(ctx, items, nil, func(tx *sql.Tx) error {
 		if user == "" {
 			_, err := tx.ExecContext(ctx, `UPDATE nyabot_sessions SET group_notes=?,notes_summarized_until=? WHERE id=?`, text, until, index.Group)
 			return err
@@ -270,35 +290,9 @@ func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user 
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `DELETE FROM nyabot_memories WHERE session_id=? AND subject_user_id=? AND category='impression'`, index.Group, user); err != nil {
-			return err
-		}
-		kept := 0
-		for _, v := range result.Get("impressions").Array() {
-			if v.Type != gjson.String {
-				return fmt.Errorf("印象应为文本")
-			}
-			impression := strings.TrimSpace(v.Str)
-			if impression == "" {
-				continue
-			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO nyabot_memories(id,session_id,content,embedding_model,category,subject_user_id,subject_user_name,
-				speaker_user_id,speaker_user_name,participant_ids,confidence,importance,date,created_at,updated_at,expires_at,source_msg_ids,is_correction)
-				VALUES(?,?,?,'','impression',?,?,'','',?,0.8,0.5,?,?,?,?,'',0)`, uuid.NewString(), index.Group, impression, user, m.name, user,
-				now.Format("20060102"), storage.Stamp(now), storage.Stamp(now), storage.Stamp(now.AddDate(0, 0, 271)))
-			if err != nil {
-				return err
-			}
-			kept++
-			if kept == 5 {
-				break
-			}
-		}
-		return ctx.Err()
+		_, err = tx.ExecContext(ctx, `DELETE FROM nyabot_memories WHERE session_id=? AND subject_user_id=? AND category='impression'`, index.Group, user)
+		return err
 	})
-	if err == nil && user != "" {
-		index.Invalidate()
-	}
 	return err == nil, err
 }
 
@@ -312,70 +306,87 @@ func PhotoText(caption, created string) (string, error) {
 }
 
 func (index *Index) Fill(ctx context.Context, filled *int) error {
+	var failures []error
 	for _, table := range []string{"nyabot_memories", "nyabot_stickers", "nyabot_photos"} {
-		key, column := "id", "content,''"
-		filter := "embedding IS NULL"
-		switch table {
-		case "nyabot_stickers":
-			key, column = "digest", "reaction,''"
-			filter = "blocked=0 AND (embedding IS NULL OR embedding_model<>?)"
-		case "nyabot_photos":
-			column = "caption,substr(created_at,1,10)"
-			filter = "embedding IS NULL OR embedding_model<>?"
+		if err := index.fillTable(ctx, table, filled); err != nil {
+			failures = append(failures, fmt.Errorf("%s 向量补算: %w", table, err))
 		}
-		var params []any
-		model := index.Config.Embedding.Model
-		if table != "nyabot_memories" {
-			params = append(params, model)
+	}
+	return errors.Join(failures...)
+}
+
+func (index *Index) fillTable(ctx context.Context, table string, filled *int) error {
+	key, column := "id", "content,''"
+	filter := "embedding IS NULL"
+	switch table {
+	case "nyabot_stickers":
+		key, column = "digest", "reaction,''"
+		filter = "blocked=0 AND (embedding IS NULL OR embedding_model<>?)"
+	case "nyabot_photos":
+		column = "caption,substr(created_at,1,10)"
+		filter = "embedding IS NULL OR embedding_model<>?"
+	}
+	var params []any
+	model := index.Config.Embedding.Model
+	if table != "nyabot_memories" {
+		params = append(params, model)
+	}
+	for {
+		rows, err := index.DB.QueryContext(ctx, "SELECT "+key+","+column+" FROM "+table+" WHERE "+filter+" LIMIT 32", params...)
+		if err != nil {
+			return err
 		}
-		for {
-			rows, err := index.DB.QueryContext(ctx, "SELECT "+key+","+column+" FROM "+table+" WHERE "+filter+" LIMIT 32", params...)
-			if err != nil {
+		var ids, texts []string
+		for rows.Next() {
+			var id, text, created string
+			if err := rows.Scan(&id, &text, &created); err != nil {
+				rows.Close()
 				return err
 			}
-			var ids, texts []string
-			for rows.Next() {
-				var id, text, created string
-				if err := rows.Scan(&id, &text, &created); err != nil {
+			if table == "nyabot_photos" {
+				text, err = PhotoText(text, created)
+				if err != nil {
 					rows.Close()
 					return err
 				}
-				if table == "nyabot_photos" {
-					text, err = PhotoText(text, created)
-					if err != nil {
-						rows.Close()
-						return err
-					}
-				}
-				ids = append(ids, id)
-				texts = append(texts, text)
 			}
-			if err := rows.Err(); err != nil {
-				return err
-			}
-			if len(ids) == 0 {
-				break
-			}
-			vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, texts, "")
-			if err != nil {
-				return err
-			}
-			err = storage.Write(index.DB, func(tx *sql.Tx) error {
-				for i, id := range ids {
-					if _, err := tx.Exec("UPDATE "+table+" SET embedding=?,embedding_model=? WHERE "+key+"=?", Blob(vectors[i]), model, id); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-			if table == "nyabot_memories" {
-				*filled += len(ids)
-			}
-			log.Printf("补算 %s 向量 %d 条", table, len(ids))
+			ids = append(ids, id)
+			texts = append(texts, text)
 		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, texts, "")
+		if err != nil {
+			return err
+		}
+		err = storage.Write(index.DB, func(tx *sql.Tx) error {
+			for i, id := range ids {
+				query := "UPDATE " + table + " SET embedding=?,embedding_model=?"
+				args := []any{Blob(vectors[i]), model}
+				if table == "nyabot_memories" {
+					query += ",updated_at=?"
+					args = append(args, storage.Stamp(time.Now()))
+				}
+				query += " WHERE " + key + "=?"
+				if table == "nyabot_stickers" {
+					query += " AND blocked=0"
+				}
+				if _, err := tx.ExecContext(ctx, query, append(args, id)...); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if table == "nyabot_memories" {
+			*filled += len(ids)
+		}
+		log.Printf("补算 %s 向量 %d 条", table, len(ids))
 	}
-	return nil
 }

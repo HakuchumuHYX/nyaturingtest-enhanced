@@ -24,6 +24,9 @@ import (
 
 const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
 
+// 读取数据库失败需上报，外部召回和向量异常允许印象查询降级。
+type RecallError struct{ error }
+
 type Index struct {
 	DB     *sql.DB
 	HTTP   *http.Client
@@ -51,7 +54,7 @@ func rank(a, b match) int { return cmp.Compare(b.score, a.score) }
 func (index *Index) load() error {
 	rows, err := index.DB.Query(`SELECT id,content,subject_user_id,subject_user_name,speaker_user_id,
 		category,date,participant_ids,confidence,importance,is_correction,embedding_model,embedding
-		FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL`, index.Group)
+		FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL ORDER BY created_at,id`, index.Group)
 	if err != nil {
 		return err
 	}
@@ -67,15 +70,20 @@ func (index *Index) load() error {
 			return err
 		}
 		if model != index.Config.Embedding.Model {
-			return fmt.Errorf("群 %s 向量模型不匹配", index.Group)
+			return RecallError{fmt.Errorf("群 %s 向量模型不匹配", index.Group)}
 		}
 		if len(data) == 0 || len(data)%4 != 0 {
-			return fmt.Errorf("无效向量长度 %d", len(data))
+			return RecallError{fmt.Errorf("无效向量长度 %d", len(data))}
 		}
 		r.participants = strings.Fields(ids)
 		r.vector = make([]float32, len(data)/4)
+		var norm float64
 		for i := range r.vector {
 			r.vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+			norm += float64(r.vector[i]) * float64(r.vector[i])
+		}
+		if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+			return RecallError{fmt.Errorf("记忆向量数值无效")}
 		}
 		items = append(items, r)
 	}
@@ -104,10 +112,13 @@ func Embed(ctx context.Context, httpClient *http.Client, e config.Endpoint, text
 	for i, item := range data {
 		var norm float64
 		for _, n := range item.Get("embedding").Array() {
+			if n.Type != gjson.Number || math.Abs(n.Float()) > math.MaxFloat32 {
+				return nil, fmt.Errorf("向量数值无效")
+			}
 			norm += n.Float() * n.Float()
 			out[i] = append(out[i], float32(n.Float()))
 		}
-		if norm == 0 {
+		if norm == 0 || math.IsNaN(norm) || math.Sqrt(norm) > math.MaxFloat32 {
 			return nil, fmt.Errorf("空向量")
 		}
 		for j := range out[i] {
@@ -170,11 +181,13 @@ func Rerank(ctx context.Context, client *http.Client, endpoint config.Endpoint, 
 		return nil, fmt.Errorf("重排结果缺少 results 数组")
 	}
 	result := []Rank{}
+	seen := map[int64]bool{}
 	for _, row := range rows.Array() {
 		id, score := row.Get("index"), row.Get("relevance_score")
-		if id.Type != gjson.Number || id.Float() != float64(id.Int()) || id.Int() < 0 || id.Int() >= int64(len(docs)) || score.Type != gjson.Number {
+		if id.Type != gjson.Number || id.Float() != float64(id.Int()) || id.Int() < 0 || id.Int() >= int64(len(docs)) || seen[id.Int()] || score.Type != gjson.Number || math.IsInf(score.Float(), 0) || math.IsNaN(score.Float()) {
 			return nil, fmt.Errorf("无效重排结果")
 		}
+		seen[id.Int()] = true
 		if score.Float() >= cutoff {
 			result = append(result, Rank{int(id.Int()), score.Float()})
 		}
@@ -246,14 +259,16 @@ func (index *Index) Search(ctx context.Context, unread []messages.Message, summa
 	active, users := map[string]bool{}, map[string]bool{}
 	for i := len(unread) - 1; i >= 0; i-- {
 		m := unread[i]
-		if m.User == messages.GroupBot {
-			continue
+		if m.User != "" && m.User != messages.GroupBot {
+			active[m.User] = true
+			users[m.User] = true
 		}
-		active[m.User] = true
-		users[m.User] = true
 		for id := range m.Mentions {
-			users[id] = true
+			if id != "" && id != messages.GroupBot {
+				users[id] = true
+			}
 		}
+
 	}
 	if len(queries) == 0 || len(users) == 0 {
 		return []string{}, nil, nil
@@ -310,11 +325,14 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 	}
 	vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, all, "Instruct: "+instruction+"\nQuery: ")
 	if err != nil {
-		return nil, err
+		return nil, RecallError{err}
 	}
 	items, err := candidatesFor(rows, vectors, users)
-	if err != nil || len(items) == 0 {
-		return nil, err
+	if err != nil {
+		return nil, RecallError{err}
+	}
+	if len(items) == 0 {
+		return nil, nil
 	}
 	items = index.rerank(ctx, items, queries, summary)
 	for i, item := range items {

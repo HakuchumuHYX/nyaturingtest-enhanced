@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -30,7 +31,8 @@ func (p *Plugin) maintain() {
 			failures = append(failures, err.Error())
 		}
 	}
-	for id, s := range sessions {
+	for _, id := range slices.Sorted(maps.Keys(sessions)) {
+		s := sessions[id]
 		if s.Role.Name == "" {
 			continue
 		}
@@ -63,10 +65,7 @@ func (p *Plugin) maintain() {
 		}
 		return &n
 	}
-	var deleted *int64
-	if len(failures) == 0 {
-		deleted = remove(`DELETE FROM nyabot_memories WHERE expires_at<=?`)
-	}
+	deleted := remove(`DELETE FROM nyabot_memories WHERE expires_at<?`)
 	forgotten := remove(`DELETE FROM nyabot_threads WHERE forget_at<=?`)
 	index := memory.Index{DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
 	var filled, pending int

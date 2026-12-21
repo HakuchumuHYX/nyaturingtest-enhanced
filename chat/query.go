@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"autochat/plugins/nyaturingtest/cards"
+	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -58,7 +60,7 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 		return nil, err
 	}
 	rows, err := s.DB.Query(`SELECT content,substr(time,1,10) FROM nyabot_global_messages WHERE session_id=? AND user_id=?
-		ORDER BY time DESC LIMIT 10`, s.ID, user)
+		ORDER BY time DESC,id DESC LIMIT 10`, s.ID, user)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +94,11 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 	}
 	personal, other, err := s.index.About(s.ctx, user, name)
 	if err != nil {
-		return nil, err
+		var recall memory.RecallError
+		if !errors.As(err, &recall) || s.ctx.Err() != nil {
+			return nil, err
+		}
+		s.Store.Warningf("印象召回失败，使用已有档案和发言: %v", err)
 	}
 	if interactions == 0 && summary == "" && personal == "" && other == "" {
 		return nil, nil

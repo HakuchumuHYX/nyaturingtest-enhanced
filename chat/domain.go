@@ -61,16 +61,14 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 	now := time.Now()
 	state := s.state
 	mood, valid := emotion(settle(state, now), feedback.Get("new_emotion"))
-	if !valid && !climbing {
+	if !valid {
 		return false, nil
 	}
-	if valid {
-		state.Mood = mood
-		state.Updated = now
-		if summary := feedback.Get("summary"); summary.Exists() && summary.Type != gjson.Null {
-			text := []rune(summary.String())
-			state.Summary = string(text[:min(len(text), 1200)])
-		}
+	state.Mood = mood
+	state.Updated = now
+	if summary := feedback.Get("summary"); summary.Exists() && summary.Type != gjson.Null {
+		text := []rune(summary.String())
+		state.Summary = string(text[:min(len(text), 1200)])
 	}
 	until := unread[len(unread)-1].Time
 	if until.After(state.Read) {
