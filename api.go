@@ -14,10 +14,10 @@ import (
 
 	zero "github.com/wdvxdr1123/ZeroBot"
 
-	"hakubot-autochat/plugins/nyaturingtest/chat"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/chat"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (p *Plugin) serve() error {

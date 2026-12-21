@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/messages"
 )
 
 type State struct {

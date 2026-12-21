@@ -18,12 +18,12 @@ import (
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
 
-	"hakubot-autochat/plugins/nyaturingtest/cards"
-	"hakubot-autochat/plugins/nyaturingtest/chat"
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/cards"
+	"autochat/plugins/nyaturingtest/chat"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (p *Plugin) handle(ctx *zero.Ctx) {

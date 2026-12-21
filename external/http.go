@@ -10,8 +10,8 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/prompts"
 )
 
 func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, body any) (gjson.Result, error) {

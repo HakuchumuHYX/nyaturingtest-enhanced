@@ -14,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 type choice struct {

@@ -20,9 +20,9 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
-	"hakubot-autochat/plugins/nyaturingtest/webconsole"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 type Client struct {

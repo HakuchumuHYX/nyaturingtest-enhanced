@@ -12,14 +12,14 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/images"
-	"hakubot-autochat/plugins/nyaturingtest/llm"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
-	"hakubot-autochat/plugins/nyaturingtest/webconsole"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/images"
+	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 type Runtime struct {

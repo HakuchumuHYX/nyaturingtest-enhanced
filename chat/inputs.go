@@ -13,9 +13,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func Mood(state storage.State, human bool) string {

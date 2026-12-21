@@ -14,7 +14,7 @@ import (
 	"github.com/tidwall/gjson"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/prompts"
 )
 
 const GroupBot = "group_bot"

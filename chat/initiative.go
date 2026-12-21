@@ -9,12 +9,12 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/external"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/external"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (s *Session) initiate(now time.Time) error {

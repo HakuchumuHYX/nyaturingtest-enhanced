@@ -10,8 +10,8 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func settle(state storage.State, now time.Time) [3]float64 {

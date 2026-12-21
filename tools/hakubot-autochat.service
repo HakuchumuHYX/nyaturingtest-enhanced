@@ -1,0 +1,16 @@
+[Unit]
+Description=HakuBot-autochat Service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/autochat
+ExecStartPre=-/usr/bin/timeout -k 5s 65s /path/to/autochat/plugins/nyaturingtest/tools/update-calendar.sh
+ExecStart=/path/to/autochat/hakubot-autochat
+StandardOutput=append:/path/to/autochat/output.log
+StandardError=inherit
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

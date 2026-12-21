@@ -8,10 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (p *Plugin) maintain() {

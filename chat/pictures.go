@@ -6,10 +6,10 @@ import (
 	"strings"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/images"
-	"hakubot-autochat/plugins/nyaturingtest/llm"
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/images"
+	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (s *Session) waitPictures(batch []messages.Message) {

@@ -21,11 +21,11 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/llm"
-	"hakubot-autochat/plugins/nyaturingtest/memory"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 var Blocked = errors.New("生图被拒绝")

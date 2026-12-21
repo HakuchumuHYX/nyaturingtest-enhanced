@@ -7,10 +7,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/persona"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func (s *Session) missedEpisodes(after time.Time) ([]string, error) {

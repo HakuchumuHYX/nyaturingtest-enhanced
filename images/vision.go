@@ -30,10 +30,10 @@ import (
 	"github.com/kettek/apng"
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/llm"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 type Library struct {

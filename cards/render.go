@@ -27,7 +27,7 @@ import (
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
 
-	"hakubot-autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/persona"
 )
 
 //go:embed *.html

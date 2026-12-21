@@ -13,8 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/messages"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 var Kinds = map[string]string{

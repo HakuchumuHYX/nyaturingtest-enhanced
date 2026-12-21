@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/cards"
-	"hakubot-autochat/plugins/nyaturingtest/prompts"
-	"hakubot-autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/cards"
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 func relation(level int) int {

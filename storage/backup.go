@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/config"
 )
 
 var backupLock sync.Mutex

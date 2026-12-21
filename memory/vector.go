@@ -17,9 +17,9 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"hakubot-autochat/plugins/nyaturingtest/config"
-	"hakubot-autochat/plugins/nyaturingtest/external"
-	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/external"
+	"autochat/plugins/nyaturingtest/messages"
 )
 
 const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
