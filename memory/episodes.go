@@ -234,7 +234,7 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 		return ctx.Err()
 	})
 	if err == nil {
-		index.rows = nil
+		index.loaded = nil
 	}
 	return err
 }

@@ -37,7 +37,14 @@ type Index struct {
 	Group  string
 	Store  *webconsole.Store
 	mu     sync.Mutex
-	rows   []record
+	loaded *indexData
+}
+
+// indexData 是加载后不可变的群记忆快照；向量按行连续存放，避免每行单独分配。
+type indexData struct {
+	rows    []record
+	vectors []float32
+	dim     int
 }
 
 type record struct {
@@ -45,7 +52,6 @@ type record struct {
 	participants                                        []string
 	confidence, importance                              float64
 	correction                                          bool
-	vector                                              []float32
 }
 
 type match struct {
@@ -56,6 +62,10 @@ type match struct {
 func rank(a, b match) int { return cmp.Compare(b.score, a.score) }
 
 func (index *Index) load() error {
+	var total int
+	if err := index.DB.QueryRow(`SELECT count(*) FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL`, index.Group).Scan(&total); err != nil {
+		return err
+	}
 	rows, err := index.DB.Query(`SELECT id,content,subject_user_id,subject_user_name,speaker_user_id,
 		category,date,participant_ids,confidence,importance,is_correction,embedding_model,embedding
 		FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL ORDER BY created_at,id`, index.Group)
@@ -64,6 +74,8 @@ func (index *Index) load() error {
 	}
 	defer rows.Close()
 	items := []record{}
+	var vectors []float32
+	dim := 0
 	for rows.Next() {
 		var r record
 		var ids, model string
@@ -79,12 +91,19 @@ func (index *Index) load() error {
 		if len(data) == 0 || len(data)%4 != 0 {
 			return RecallError{fmt.Errorf("无效向量长度 %d", len(data))}
 		}
+		width := len(data) / 4
+		if dim == 0 {
+			dim = width
+			vectors = make([]float32, 0, total*width)
+		} else if width != dim {
+			return RecallError{fmt.Errorf("群 %s 向量维度不一致", index.Group)}
+		}
 		r.participants = strings.Fields(ids)
-		r.vector = make([]float32, len(data)/4)
 		var norm float64
-		for i := range r.vector {
-			r.vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
-			norm += float64(r.vector[i]) * float64(r.vector[i])
+		for i := 0; i < width; i++ {
+			v := math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+			norm += float64(v) * float64(v)
+			vectors = append(vectors, v)
 		}
 		if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
 			return RecallError{fmt.Errorf("记忆向量数值无效")}
@@ -94,7 +113,7 @@ func (index *Index) load() error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	index.rows = items
+	index.loaded = &indexData{rows: items, vectors: vectors, dim: dim}
 	return nil
 }
 
@@ -137,21 +156,22 @@ func Embed(ctx context.Context, store *webconsole.Store, httpClient *http.Client
 	return out, nil
 }
 
-func candidatesFor(rows []record, vectors [][]float32, users map[string]bool) ([]match, error) {
+func candidatesFor(data *indexData, vectors [][]float32, users map[string]bool) ([]match, error) {
 	best := map[string]match{}
 	for _, query := range vectors {
+		if len(query) != data.dim {
+			return nil, fmt.Errorf("查询与记忆向量维度不符")
+		}
 		matches := []match{}
-		for i := range rows {
-			r := &rows[i]
+		for i := range data.rows {
+			r := &data.rows[i]
 			if !(len(r.participants) == 0 && users[""]) && !slices.ContainsFunc(r.participants, func(id string) bool { return users[id] }) {
 				continue
 			}
-			if len(query) != len(r.vector) {
-				return nil, fmt.Errorf("查询与记忆向量维度不符")
-			}
+			vector := data.vectors[i*data.dim : (i+1)*data.dim]
 			var score float32
 			for j, x := range query {
-				score += x * r.vector[j]
+				score += x * vector[j]
 			}
 			matches = append(matches, match{r, float64(score)})
 		}
@@ -326,15 +346,15 @@ func (index *Index) About(ctx context.Context, user, name string) (string, strin
 // retrieve 懒加载索引、查询向量、筛选候选并重排，最后按时间衰减和关系权重调整分数。
 func (index *Index) retrieve(ctx context.Context, queries, extra []string, summary string, active, users map[string]bool) ([]match, error) {
 	index.mu.Lock()
-	if index.rows == nil {
+	if index.loaded == nil {
 		if err := index.load(); err != nil {
 			index.mu.Unlock()
 			return nil, err
 		}
 	}
-	rows := index.rows
+	data := index.loaded
 	index.mu.Unlock()
-	if len(rows) == 0 {
+	if len(data.rows) == 0 {
 		return nil, nil
 	}
 	all := slices.Concat(queries, extra)
@@ -345,7 +365,7 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 	if err != nil {
 		return nil, RecallError{err}
 	}
-	items, err := candidatesFor(rows, vectors, users)
+	items, err := candidatesFor(data, vectors, users)
 	if err != nil {
 		return nil, RecallError{err}
 	}

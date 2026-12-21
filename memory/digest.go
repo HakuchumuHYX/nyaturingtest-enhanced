@@ -25,7 +25,7 @@ import (
 // Invalidate 丢弃已加载的群记忆索引，下次检索时从数据库重建。
 func (index *Index) Invalidate() {
 	index.mu.Lock()
-	index.rows = nil
+	index.loaded = nil
 	index.mu.Unlock()
 }
 
