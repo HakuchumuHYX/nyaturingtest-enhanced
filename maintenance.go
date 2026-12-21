@@ -92,7 +92,8 @@ func (p *Plugin) maintain() {
 }
 
 func pruneCache() {
-	for folder, days := range map[string]int{"raw": 2, "caption": 30} {
+	now := time.Now()
+	for folder, age := range map[string]time.Duration{"raw": 48 * time.Hour, "caption": 30 * 24 * time.Hour} {
 		dir := filepath.Join(config.CacheDir, folder)
 		files, err := os.ReadDir(dir)
 		if os.IsNotExist(err) {
@@ -108,7 +109,7 @@ func pruneCache() {
 				log.Print(err)
 				continue
 			}
-			if info.Mode().IsRegular() && info.ModTime().Before(time.Now().AddDate(0, 0, -days)) {
+			if info.Mode().IsRegular() && now.Sub(info.ModTime()) > age {
 				if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
 					log.Print(err)
 				}

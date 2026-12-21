@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,8 +22,42 @@ import (
 const GroupBot = "group_bot"
 
 type Picture struct {
-	URL, Marker     string
-	Sticker, Quoted bool
+	URL, Unique, Marker string
+	Sticker, Quoted     bool
+}
+
+func (p Picture) Kind() string {
+	if p.Sticker {
+		return "表情包"
+	}
+	return "图片"
+}
+
+func (m *Message) AddPicture(data gjson.Result, quoted bool, source string) string {
+	pic := Picture{URL: data.Get("url").Str, Unique: data.Get("file_unique").String(), Sticker: data.Get("sub_type").Int() == 1, Quoted: quoted}
+	for {
+		pic.Marker = "[" + pic.Kind() + "#" + uuid.NewString()[:8] + "]"
+		if !strings.Contains(source, pic.Marker) && !slices.ContainsFunc(m.Pictures, func(old Picture) bool { return old.Marker == pic.Marker }) {
+			break
+		}
+	}
+	m.Pictures = append(m.Pictures, pic)
+	return pic.Marker
+}
+
+func (m *Message) ReplacePicture(pic Picture, text string) {
+	m.Content = strings.Replace(m.Content, pic.Marker, text, 1)
+	if !pic.Quoted {
+		m.OwnText = strings.Replace(m.OwnText, pic.Marker, text, 1)
+	}
+}
+
+// 临时标识只用于在线回填，重启后没有对应的描述任务。
+func (m Message) WithoutMarkers() Message {
+	for _, pic := range m.Pictures {
+		m.ReplacePicture(pic, "["+pic.Kind()+"]")
+	}
+	return m
 }
 
 type Message struct {
@@ -67,7 +102,9 @@ func (m *Message) Recall(content string) {
 }
 
 func (m Message) Action() bool {
-	return m.Notice || m.Poke || m.ReactionID != ""
+	// SQLite 只保存消息正文，照片失败通知重载后仍应排除在真实发言之外。
+	photoNote := m.User == "" && (m.Content == prompts.PhotoFailedNote || m.Content == prompts.PhotoBlockedNote)
+	return m.Notice || m.Poke || m.ReactionID != "" || photoNote
 }
 
 func (m Message) Addresses(name string, aliases []string) bool {
@@ -235,7 +272,13 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 			}
 			content := original.Content
 			if utf8.RuneCountInString(content) > 800 {
-				content = string([]rune(content)[:800]) + "..."
+				content = string([]rune(content)[:800])
+				for _, pic := range original.Pictures {
+					if start := strings.Index(original.Content, pic.Marker); start >= 0 && start < len(content) && start+len(pic.Marker) > len(content) {
+						content = content[:start]
+					}
+				}
+				content += "..."
 			}
 			fmt.Fprintf(&body, ` [回复 %s: "%s"] `, original.Name, content)
 			m.Pictures = append(m.Pictures, original.Pictures...)
@@ -256,10 +299,8 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 			text = " @" + name + " "
 		case "image":
 			if text == "" {
-				text = fmt.Sprintf("[图片#%d]", len(m.Pictures)+1)
-				sticker := data.Get("sub_type").Int() == 1
-				m.Pictures = append(m.Pictures, Picture{URL: data.Get("url").Str, Marker: text, Sticker: sticker})
-				if !sticker {
+				text = m.AddPicture(data, false, event.Raw+original.Content)
+				if data.Get("sub_type").Int() != 1 {
 					words.WriteString(text)
 				}
 			}

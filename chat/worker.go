@@ -5,8 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
+
 	"regexp"
 	"slices"
 	"strconv"
@@ -475,61 +474,92 @@ func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhot
 	return replies
 }
 
+func (s *Session) photoProblem(err error) {
+	if s.ctx.Err() != nil {
+		return
+	}
+	note := prompts.PhotoFailedNote
+	switch {
+	case errors.Is(err, images.Blocked):
+		note = prompts.PhotoBlockedNote
+	case !errors.Is(err, images.MissingPortrait):
+		s.photoReady = time.Now().Add(10 * time.Minute)
+	}
+	if err := s.RecordAction(messages.Message{Name: s.Role.Name, Content: note, Notice: true, Time: time.Now()}); err != nil {
+		log.Print(err)
+	}
+}
+
+func (s *Session) preparePhoto(item reply, album map[string]images.Media) (images.Media, error) {
+	if item.photoRef != "" {
+		return s.Images.OldPhoto(s.ctx, s.Snapshot().Preset, album[item.photoRef])
+	}
+	photo, err := s.Images.Photo(s.ctx, s.ID, s.Role, item.kind, item.description)
+	if err != nil {
+		s.photoProblem(err)
+	}
+	return photo, err
+}
+
 func (s *Session) dispatch(self int64, replies []reply, history []messages.Message, album map[string]images.Media) {
+	type part struct {
+		text  string
+		media images.Media
+	}
 	photoUsed, stickerUsed := false, false
 	for i, item := range replies {
-		content := item.content
-		var media images.Media
-		var err error
+		if !s.canSend() {
+			return
+		}
+		var outgoing []part
+		if item.content != "" {
+			outgoing = append(outgoing, part{text: item.content})
+		}
 		if item.kind != "" || item.photoRef != "" {
 			if s.Settings.Image.Model == "" || photoUsed || time.Now().Before(s.photoReady) {
 				continue
 			}
 			photoUsed = true
-			if ref := item.photoRef; ref != "" {
-				media = album[ref]
-				if media.ID == 0 {
-					continue
-				}
-				media.Data, err = os.ReadFile(filepath.Join(s.Settings.DataDir, "photos", media.Digest+".jpg"))
-			} else {
-				media, err = s.Images.Photo(s.ctx, s.ID, s.Role, item.kind, item.description)
-			}
+			photo, err := s.preparePhoto(item, album)
 			if err != nil {
-				log.Print(err)
-				if !errors.Is(err, images.Blocked) && !errors.Is(err, images.MissingPortrait) {
-					s.photoReady = time.Now().Add(10 * time.Minute)
-				}
+				log.Printf("照片准备失败: %v", err)
 				continue
 			}
-		} else if item.tag != "" && !stickerUsed {
+			outgoing = append(outgoing, part{media: photo})
+		}
+		if item.tag != "" && !stickerUsed {
 			stickerUsed = true
-			media, err = s.Images.Sticker(s.ctx, item.tag, item.want)
+			sticker, err := s.Images.Sticker(s.ctx, item.tag, item.want)
 			if err != nil {
 				log.Print(err)
+			} else if len(sticker.Data) > 0 {
+				outgoing = append(outgoing, part{media: sticker})
 			}
-		}
-		if content == "" && len(media.Data) == 0 {
-			continue
 		}
 		target := item.target
 		if target != "" && !slices.ContainsFunc(history, func(m messages.Message) bool { return m.PlatformID() == target }) {
 			target = ""
 		}
-		if content != "" {
-			if err := s.sendOne(self, content, target, images.Media{}); err != nil {
+		for j, p := range outgoing {
+			attempted, err := s.sendOne(self, p.text, target, p.media)
+			if err != nil {
 				log.Print(err)
 			}
-			target = ""
-			if (len(media.Data) > 0 || i+1 < len(replies)) && !s.pause(content) {
+			if !attempted {
+				for _, left := range outgoing[j:] {
+					s.Images.Discard(left.media)
+				}
 				return
 			}
-		}
-		if len(media.Data) > 0 {
-			if err := s.sendOne(self, "", target, media); err != nil {
-				log.Print(err)
+			target = ""
+			text := p.text
+			if text == "" {
+				text = mediaText(p.media)
 			}
-			if i+1 < len(replies) && !s.pause(mediaText(media)) {
+			if (j+1 < len(outgoing) || i+1 < len(replies)) && !s.pause(text) {
+				for _, left := range outgoing[j+1:] {
+					s.Images.Discard(left.media)
+				}
 				return
 			}
 		}
@@ -560,15 +590,19 @@ func (s *Session) canSend() bool {
 	return s.ctx.Err() == nil && !s.mutedUntil.After(time.Now())
 }
 
-func (s *Session) sendOne(self int64, content, target string, media images.Media) error {
+func (s *Session) sendOne(self int64, content, target string, media images.Media) (bool, error) {
 	s.sending.Lock()
 	defer s.sending.Unlock()
 	if !s.canSend() {
-		return errors.New("会话结束或禁言期间取消发送")
+		return false, errors.New("会话结束或禁言期间取消发送")
 	}
 	id, err := s.Send(s.ctx, self, s.ID, content, target, media)
 	if err != nil {
-		return err
+		if len(media.Data) > 0 && media.Kind != "sticker" {
+			s.Images.Discard(media)
+			s.photoProblem(err)
+		}
+		return true, err
 	}
 	if len(media.Data) > 0 {
 		if media.Kind != "sticker" {
@@ -584,8 +618,8 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 	s.state.Spoke = time.Now()
 	m := messages.Message{ID: id, Name: s.Role.Name, User: strconv.FormatInt(self, 10), Content: content, Time: s.state.Spoke}
 	if err := s.remember(m); err != nil {
-		return err
+		return true, err
 	}
 	_, err = s.DB.Exec(`UPDATE nyabot_sessions SET last_speak_time=? WHERE id=?`, storage.Stamp(m.Time), s.ID)
-	return err
+	return true, err
 }

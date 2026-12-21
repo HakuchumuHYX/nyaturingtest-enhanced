@@ -1,12 +1,12 @@
 package chat
 
 import (
+	"cmp"
 	"fmt"
 	"log"
 	"strings"
 	"time"
 
-	"autochat/plugins/nyaturingtest/images"
 	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/storage"
@@ -34,58 +34,95 @@ func (s *Session) describe(m messages.Message) {
 	defer close(m.CaptionDone)
 	var direct, quoted int
 	for _, pic := range m.Pictures {
-		data, err := s.Images.Fetch(s.ctx, pic.URL)
+		if s.ctx.Err() != nil {
+			return
+		}
+		fallback := "[" + pic.Kind() + "]"
+		image, reason, err := s.Images.ReadPicture(s.ctx, pic.URL, pic.Unique)
 		if err != nil {
 			s.Store.Warningf("处理群图片失败: %v", err)
+			s.fillPicture(m, pic, cmp.Or(reason, fallback))
 			continue
 		}
-		input, ext, err := images.Prepare(data)
-		if err != nil {
-			s.Store.Warningf("处理群图片失败: %v", err)
-			continue
+		if pic.Sticker && !pic.Quoted {
+			if err := s.Images.NoteSeen(image.Digest); err != nil {
+				log.Print(err)
+			}
 		}
-		label := "图片"
-		if pic.Sticker {
-			label = "表情包"
+		if s.Role.Name == "" {
+			s.fillPicture(m, pic, fallback)
+			continue
 		}
 		if pic.Quoted {
 			quoted++
-			input.Label = fmt.Sprintf("消息 %s 引用的第 %d 张图", m.ID, quoted)
+			image.Input.Label = fmt.Sprintf("消息 %s 引用的第 %d 张图", m.ID, quoted)
 		} else {
 			direct++
-			input.Label = fmt.Sprintf("消息 %s 的第 %d 张图", m.ID, direct)
+			image.Input.Label = fmt.Sprintf("消息 %s 的第 %d 张图", m.ID, direct)
 		}
-		s.mu.Lock()
-		for _, item := range s.pending {
-			if item.ID == m.ID && strings.Contains(item.Content, pic.Marker) {
+		if !s.attachPicture(m, image.Input) {
+			return
+		}
+		caption, keep, err := s.Images.Describe(s.ctx, s.ID, image, pic.Sticker)
+		if err != nil {
+			s.Store.Warningf("图片描述失败: %v", err)
+			s.fillPicture(m, pic, fallback)
+			continue
+		}
+		s.fillPicture(m, pic, "["+pic.Kind()+": "+caption+"]")
+		if keep != nil && s.ctx.Err() == nil {
+			s.spawn(func() {
+				if err := s.Images.Collect(s.ctx, s.ID, image, *keep, pic.Quoted); err != nil {
+					log.Print(err)
+				}
+			})
+		}
+	}
+}
+
+// 超时后消息可能已移入 history。只给仍在窗口内的原消息附图。
+func (s *Session) attachPicture(m messages.Message, input llm.Image) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return false
+	}
+	for _, batch := range s.messageBatches() {
+		for _, item := range batch {
+			if item.CaptionDone != m.CaptionDone || len(item.Pictures) == 0 {
+				continue
+			}
+			if item.Time.After(s.state.Read) || s.recalled != nil {
 				if s.originals == nil {
 					s.originals = make(map[string][]llm.Image)
 				}
 				s.originals[m.ID] = append(s.originals[m.ID], input)
-				break
 			}
+			return true
 		}
-		s.mu.Unlock()
-		caption, err := s.Images.Describe(s.ctx, s.ID, data, input, ext, pic.Sticker)
-		if err != nil {
-			s.Store.Warningf("处理群图片失败: %v", err)
-			continue
-		}
-		s.mu.Lock()
-		for j, items := range [][]messages.Message{s.pending, s.history} {
-			for k := range items {
-				item := &items[k]
-				if item.ID != m.ID || !strings.Contains(item.Content, pic.Marker) {
-					continue
-				}
-				item.Content = strings.Replace(item.Content, pic.Marker, "["+label+": "+caption+"]", 1)
-				if j == 1 {
-					if err := storage.SaveMessage(s.DB, s.ID, *item); err != nil {
-						log.Print(err)
-					}
+	}
+	return false
+}
+
+func (s *Session) fillPicture(m messages.Message, pic messages.Picture, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return
+	}
+	for j, batch := range s.messageBatches() {
+		for i := range batch {
+			item := &batch[i]
+			if item.CaptionDone != m.CaptionDone || !strings.Contains(item.Content, pic.Marker) {
+				continue
+			}
+			item.ReplacePicture(pic, text)
+			if j == 0 {
+				if err := storage.SaveMessage(s.DB, s.ID, item.WithoutMarkers()); err != nil {
+					log.Print(err)
 				}
 			}
+			return
 		}
-		s.mu.Unlock()
 	}
 }

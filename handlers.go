@@ -81,6 +81,82 @@ func parseCommand(e *zero.Event) (cmd, rest, reply, target string) {
 	return
 }
 
+func (p *Plugin) deleteStickers(self int64, group, id string) string {
+	original, err := p.Action(p.ctx, self, "get_msg", map[string]any{"message_id": id})
+	if err != nil {
+		log.Print(err)
+		return "获取原消息失败"
+	}
+	if source := original.Get("group_id").String(); source != "" && source != group {
+		return "获取原消息失败"
+	}
+	var removed, blocked, failed, dbFailed int
+	for _, seg := range original.Get("message").Array() {
+		if seg.Get("type").Str != "image" {
+			continue
+		}
+		pic, _, err := p.Images.ReadPicture(p.ctx, seg.Get("data.url").Str, seg.Get("data.file_unique").String())
+		if err != nil {
+			log.Print(err)
+			failed++
+			continue
+		}
+		existed, err := p.Images.Block(pic.Digest)
+		if err != nil {
+			log.Print(err)
+			dbFailed++
+			continue
+		}
+		if existed {
+			removed++
+		} else {
+			blocked++
+		}
+	}
+	var parts []string
+	for _, item := range []struct {
+		label string
+		count int
+	}{
+		{"已从库里删掉并拉黑", removed}, {"库里没有、已拉黑", blocked}, {"下载失败", failed}, {"删除失败", dbFailed},
+	} {
+		if item.count > 0 {
+			parts = append(parts, fmt.Sprintf("%s %d 张", item.label, item.count))
+		}
+	}
+	if len(parts) == 0 {
+		return "用法：回复一条带图的消息，发 stickerdel"
+	}
+	return strings.Join(parts, "，")
+}
+
+func (p *Plugin) deletePhoto(group, id string) string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	var content string
+	var found bool
+	if s := p.sessions[group]; s != nil {
+		content, found = s.RecentContent(id)
+	}
+	if !found {
+		m, _, err := storage.Original(p.DB, group, id)
+		if err != nil {
+			log.Print(err)
+			return "未能删除图片"
+		}
+		content = m.Content
+	}
+	removed, err := p.Images.DeletePhoto(group, content)
+	if err != nil {
+		log.Print(err)
+		return "未能删除图片"
+	}
+	if removed {
+		return "已从相册删掉"
+	}
+	return "相册里没有这张"
+}
+
 func (p *Plugin) handle(ctx *zero.Ctx) {
 	e := ctx.Event
 	p.mu.RLock()
@@ -110,24 +186,11 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				}
 				return
 			}
-			var err error
 			if cmd == "stickerdel" {
-				original, lookupErr := action(p.ctx, e.SelfID, "get_msg", map[string]any{"message_id": id})
-				if lookupErr != nil {
-					log.Print(lookupErr)
-					ctx.Send("获取原消息失败")
-					return
-				}
-				err = p.Images.Block(p.ctx, original.Get(`message.#(type=="image").data.url`).Str)
+				ctx.Send(p.deleteStickers(e.SelfID, group, id))
 			} else {
-				err = p.Images.DeletePhoto(group, id)
+				ctx.Send(p.deletePhoto(group, id))
 			}
-			if err != nil {
-				log.Print(err)
-				ctx.Send("未能删除图片")
-				return
-			}
-			ctx.Send("已删除")
 			return
 		}
 		if group != "0" && cmd == "token统计" {

@@ -32,6 +32,7 @@ var Blocked = errors.New("生图被拒绝")
 var MissingPortrait = errors.New("缺少定妆照")
 
 type Media struct {
+	Taken                          time.Time
 	Data                           []byte
 	Caption, Digest, Kind, Request string
 	ID                             int64
@@ -116,6 +117,7 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 			}
 		}
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, e.Duration())
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", url, &buf)
@@ -159,7 +161,9 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 	if text := result.Get("data.0.b64_json").Str; text != "" {
 		return base64.StdEncoding.DecodeString(text)
 	}
-	return l.Fetch(ctx, result.Get("data.0.url").Str)
+	download, stop := context.WithTimeout(parent, e.Duration())
+	defer stop()
+	return l.Fetch(download, result.Get("data.0.url").Str)
 }
 
 func (l *Library) Photo(ctx context.Context, group string, role config.Preset, kind, describe string) (Media, error) {
@@ -205,21 +209,43 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	if err != nil {
 		return Media{}, err
 	}
-	jpeg, err := jpegBytes(img)
+	jpeg, err := jpegBytes(img, 88)
 	if err != nil {
 		return Media{}, err
 	}
-	input, ext, err := Prepare(jpeg)
-	if err != nil {
-		return Media{}, err
-	}
-	input.Label = "她自己拍的这张"
-	caption, err := l.Describe(ctx, group, jpeg, input, ext, false)
+	digest := fmt.Sprintf("%x", sha1.Sum(jpeg))
+	input := llm.Image{Label: "她自己拍的这张", URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg)}
+	caption, _, err := l.Describe(ctx, group, Picture{jpeg, input, "jpg", digest}, false)
 	if err != nil {
 		log.Printf("照片描述失败，使用拍摄需求: %v", err)
 		caption = normalizeCaption(describe)
 	}
-	return Media{Data: jpeg, Caption: caption, Kind: kind, Request: describe, Digest: fmt.Sprintf("%x", sha1.Sum(jpeg))}, nil
+	return Media{Data: jpeg, Caption: caption, Kind: kind, Request: describe, Digest: digest, Taken: now}, nil
+}
+
+func (l *Library) OldPhoto(ctx context.Context, preset string, m Media) (Media, error) {
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	err := l.DB.QueryRowContext(ctx, `SELECT digest,caption FROM nyabot_photos WHERE id=? AND preset=?`, m.ID, preset).Scan(&m.Digest, &m.Caption)
+	if err != nil {
+		return Media{}, err
+	}
+	m.Data, err = os.ReadFile(filepath.Join(l.Settings.DataDir, "photos", m.Digest+".jpg"))
+	if err == nil && len(m.Data) == 0 {
+		err = errors.New("旧照文件为空")
+	}
+	return m, err
+}
+
+func (l *Library) Discard(m Media) {
+	if m.Taken.IsZero() {
+		return
+	}
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	if err := l.cleanup(m.Digest, "jpg", false); err != nil {
+		log.Print(err)
+	}
 }
 
 func (l *Library) Sent(ctx context.Context, group, preset string, m Media) error {
@@ -232,19 +258,21 @@ func (l *Library) Sent(ctx context.Context, group, preset string, m Media) error
 		_, err := l.DB.Exec(`UPDATE nyabot_photos SET last_sent_at=? WHERE id=? AND preset=?`, now, m.ID, preset)
 		return err
 	}
-	path := filepath.Join(l.Settings.DataDir, "photos", m.Digest+".jpg")
-	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, m.Data, 0600); err != nil {
-		return err
-	}
+	now = storage.Stamp(m.Taken)
 	text, err := memory.PhotoText(m.Caption, now[:10])
 	if err != nil {
 		return err
 	}
 	vector, model := l.mediaVector(ctx, text)
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	if err := writeAtomic(filepath.Join(l.Settings.DataDir, "photos", m.Digest+".jpg"), m.Data); err != nil {
+		return err
+	}
 	_, err = l.DB.Exec(`INSERT INTO nyabot_photos(session_id,preset,kind,request,caption,digest,embedding,embedding_model,created_at,last_sent_at)
 		VALUES(?,?,?,?,?,?,?,?,?,?)`, group, preset, m.Kind, m.Request, m.Caption, m.Digest, vector, model, now, now)
-	return err
+	if err != nil {
+		return errors.Join(err, l.cleanup(m.Digest, "jpg", false))
+	}
+	return nil
 }

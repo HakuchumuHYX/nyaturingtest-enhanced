@@ -64,15 +64,15 @@ type Session struct {
 	done        chan struct{}
 	wake        chan struct{}
 	// 每次重置或换预设都停掉旧 Session，旧 worker 退出后再发布新实例。
-	mu                   sync.Mutex
-	sending              sync.Mutex
-	self                 int64
-	state                storage.State
-	history, pending     []messages.Message
-	partners             map[string]bool
-	lastLook, mutedUntil time.Time
-	groupInfoAt          time.Time
-	groupInfo            string
+	mu                           sync.Mutex
+	sending                      sync.Mutex
+	self                         int64
+	state                        storage.State
+	history, processing, pending []messages.Message
+	partners                     map[string]bool
+	lastLook, mutedUntil         time.Time
+	groupInfoAt                  time.Time
+	groupInfo                    string
 }
 
 func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
@@ -270,6 +270,22 @@ func (s *Session) spawn(task func()) {
 	s.background.Go(func() { defer s.activeTasks.Add(-1); task() })
 }
 
+// 调用方持有 mu。只有 history 中的改动需要同步到已保存的消息。
+func (s *Session) messageBatches() [][]messages.Message {
+	return [][]messages.Message{s.history, s.processing, s.pending}
+}
+
+func (s *Session) RecentContent(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.history[max(0, len(s.history)-20):] {
+		if m.ID == id {
+			return m.Content, true
+		}
+	}
+	return "", false
+}
+
 func (s *Session) Enqueue(m messages.Message, self int64) error {
 	if m.User == messages.GroupBot {
 		s.sending.Lock()
@@ -281,7 +297,7 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 		return s.ctx.Err()
 	}
 	m.EnsureID()
-	for _, items := range [][]messages.Message{s.pending, s.history} {
+	for _, items := range s.messageBatches() {
 		if slices.ContainsFunc(items, func(prev messages.Message) bool { return prev.ID == m.ID }) {
 			return nil
 		}
@@ -319,7 +335,7 @@ func (s *Session) Recall(id, content string) error {
 	if s.recalled != nil {
 		s.recalled[id] = content
 	}
-	for _, items := range [][]messages.Message{s.pending, s.history} {
+	for _, items := range s.messageBatches() {
 		for i := range items {
 			if items[i].ID == id {
 				items[i].Recall(content)
@@ -332,7 +348,7 @@ func (s *Session) Recall(id, content string) error {
 
 func (s *Session) remember(m messages.Message) error {
 	m.EnsureID()
-	err := storage.SaveMessage(s.DB, s.ID, m)
+	err := storage.SaveMessage(s.DB, s.ID, m.WithoutMarkers())
 	s.history = append(s.history, m)
 	slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })
 	if len(s.history) > 200 {
@@ -347,12 +363,12 @@ func (s *Session) worker() {
 	defer func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		for _, m := range s.pending {
-			if err := s.remember(m); err != nil {
+		for _, m := range append(s.processing, s.pending...) {
+			if err := s.remember(m.WithoutMarkers()); err != nil {
 				log.Print(err)
 			}
 		}
-		s.pending = nil
+		s.processing, s.pending, s.originals = nil, nil, nil
 	}()
 	scan := time.NewTicker(10 * time.Minute)
 	defer scan.Stop()
@@ -379,17 +395,18 @@ func (s *Session) worker() {
 		case <-s.wake:
 		default:
 		}
-		batch := slices.Clone(s.pending)
+		s.processing, s.pending = s.pending, nil
+		batch := slices.Clone(s.processing)
 		s.mu.Unlock()
 		s.waitPictures(batch)
 		s.mu.Lock()
-		batch = s.pending
+		batch = s.processing
 		for _, m := range batch {
 			if err := s.remember(m); err != nil {
 				s.Store.Warningf("保存群消息失败: %v", err)
 			}
 		}
-		s.pending = nil
+		s.processing = nil
 		if s.Role.Name == "" || s.ctx.Err() != nil {
 			s.mu.Unlock()
 			continue
@@ -404,8 +421,9 @@ func (s *Session) worker() {
 		s.recalled = nil
 		if wait > 0 {
 			revisit = time.After(wait)
-		} else {
-			for _, m := range history {
+		}
+		for _, m := range history {
+			if !m.Time.After(s.state.Read) {
 				delete(s.originals, m.ID)
 			}
 		}

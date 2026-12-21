@@ -21,8 +21,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/disintegration/imaging"
@@ -37,6 +39,7 @@ import (
 )
 
 type Library struct {
+	mediaMu  sync.Mutex // 串行提交媒体索引和对应文件，网络请求在锁外完成。
 	DB       *sql.DB
 	HTTP     *http.Client
 	Settings *config.Settings
@@ -48,35 +51,148 @@ var captions = make(chan struct{}, 4)
 
 const maxBytes = 16 << 20
 
-func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
-	select {
-	case downloads <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+var fileID = regexp.MustCompile(`[?&]fileid=([A-Za-z0-9_-]+)`)
+var safeKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
+func rawKey(url, unique string) string {
+	key := strings.TrimSpace(unique)
+	if match := fileID.FindStringSubmatch(url); match != nil {
+		key = match[1]
 	}
-	defer func() { <-downloads }()
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
+	if !safeKey.MatchString(key) || strings.Contains(key, "..") || key == "." {
+		return ""
+	}
+	return key
+}
+
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0750); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".image-*")
+	if err != nil {
+		return err
+	}
+	defer remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+// 头像和生图结果使用调用方的超时，只有群消息图片需要 QQ 缓存与重试。
+func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
+	data, _, err := l.download(ctx, url, false)
+	return data, err
+}
+
+func (l *Library) download(ctx context.Context, url string, group bool) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return nil, err
+		return nil, "[无效图片]", err
 	}
 	res, err := l.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 || res.ContentLength > maxBytes {
-		return nil, fmt.Errorf("取图失败: HTTP %d 大小 %d", res.StatusCode, res.ContentLength)
+	if res.StatusCode/100 != 2 {
+		reason := ""
+		if res.StatusCode/100 == 4 {
+			reason = "[图片下载失败]"
+		}
+		return nil, reason, fmt.Errorf("取图 HTTP %d", res.StatusCode)
+	}
+	if group {
+		mime, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
+		switch strings.ToLower(strings.TrimSpace(mime)) {
+		case "", "image/jpeg", "image/png", "image/gif", "image/webp":
+		default:
+			return nil, "[图片类型不支持]", fmt.Errorf("不支持的图片类型 %q", mime)
+		}
+	}
+	if res.ContentLength > maxBytes {
+		return nil, "[图片过大]", errors.New("图片超过 16 MiB")
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if len(data) > maxBytes {
-		return nil, errors.New("图片超过 16 MiB")
+		return nil, "[图片过大]", errors.New("图片超过 16 MiB")
 	}
-	return data, nil
+	if len(data) == 0 {
+		return nil, "[图片下载失败]", errors.New("图片响应为空")
+	}
+	return data, "", nil
+}
+
+func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, error) {
+	if url == "" {
+		return nil, "[无效图片]", errors.New("图片地址为空")
+	}
+	key := rawKey(url, unique)
+	path := filepath.Join(config.CacheDir, "raw", key)
+	if key != "" {
+		data, err := os.ReadFile(path)
+		if err == nil && len(data) > 0 {
+			return data, "", nil
+		}
+		if err != nil && !os.IsNotExist(err) {
+			log.Print(err)
+		}
+	}
+	for attempt := 1; ; attempt++ {
+		deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+		data, reason, err := l.download(deadline, url, true)
+		cancel()
+		if err == nil {
+			if key != "" {
+				if err := writeAtomic(path, data); err != nil {
+					log.Print(err)
+				}
+			}
+			return data, "", nil
+		}
+		if reason != "" {
+			return nil, reason, err
+		}
+		if attempt == 2 || ctx.Err() != nil {
+			return nil, "[图片下载失败]", err
+		}
+		log.Printf("图片下载失败，稍后重试: %v", err)
+		select {
+		case <-ctx.Done():
+			return nil, "[图片下载失败]", ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+}
+
+type Picture struct {
+	Data        []byte
+	Input       llm.Image
+	Ext, Digest string
+}
+
+func (l *Library) ReadPicture(ctx context.Context, url, unique string) (Picture, string, error) {
+	select {
+	case downloads <- struct{}{}:
+	case <-ctx.Done():
+		return Picture{}, "[图片处理出错]", ctx.Err()
+	}
+	defer func() { <-downloads }()
+	data, reason, err := l.raw(ctx, url, unique)
+	if err != nil {
+		return Picture{}, reason, err
+	}
+	input, ext, err := Prepare(data)
+	if err != nil {
+		return Picture{}, "", err
+	}
+	return Picture{data, input, ext, fmt.Sprintf("%x", sha1.Sum(data))}, "", nil
 }
 
 func decode(data []byte) (image.Image, string, error) {
@@ -99,11 +215,11 @@ func decode(data []byte) (image.Image, string, error) {
 	return img, format, err
 }
 
-func jpegBytes(img image.Image) ([]byte, error) {
+func jpegBytes(img image.Image, quality int) ([]byte, error) {
 	canvas := imaging.New(img.Bounds().Dx(), img.Bounds().Dy(), color.White)
 	draw.Draw(canvas, canvas.Bounds(), img, img.Bounds().Min, draw.Over)
 	var out bytes.Buffer
-	err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: 90})
+	err := jpeg.Encode(&out, canvas, &jpeg.Options{Quality: quality})
 	return out.Bytes(), err
 }
 
@@ -122,7 +238,7 @@ func Prepare(data []byte) (llm.Image, string, error) {
 		payload = out.Bytes()
 		mime = "png"
 	} else {
-		payload, err = jpegBytes(img)
+		payload, err = jpegBytes(img, 90)
 	}
 	if err != nil {
 		return llm.Image{}, "", err
@@ -212,7 +328,7 @@ func stickerGrid(data []byte, ext string) ([]byte, error) {
 			canvas = previous
 		}
 	}
-	return jpegBytes(result)
+	return jpegBytes(result, 90)
 }
 
 func normalizeCaption(text string) string {
@@ -224,30 +340,71 @@ func cleanCaption(text string) string {
 	return prompts.Prefix(normalizeCaption(text), 120)
 }
 
-func (l *Library) Describe(ctx context.Context, group string, data []byte, input llm.Image, ext string, sticker bool) (string, error) {
-	select {
-	case captions <- struct{}{}:
-	case <-ctx.Done():
-		return "", ctx.Err()
+type StickerInfo struct {
+	Reaction, Subject string
+	Tags              []string
+}
+
+func stickerCaption(reaction, subject string) string {
+	if subject != "" {
+		return reaction + "；" + subject
 	}
-	defer func() { <-captions }()
-	digest := fmt.Sprintf("%x", sha1.Sum(data))
-	path := filepath.Join(config.CacheDir, "caption", digest+".txt")
-	if sticker {
-		_, err := l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=? WHERE digest=? AND blocked=0`, storage.Stamp(time.Now()), digest)
-		if err != nil {
-			log.Print(err)
-		}
+	return reaction
+}
+
+func (l *Library) NoteSeen(digest string) error {
+	now := storage.Stamp(time.Now())
+	res, err := l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=? WHERE digest=? AND blocked=0`, now, digest)
+	if err != nil {
+		return err
 	}
+	if count, err := res.RowsAffected(); err != nil || count > 0 {
+		return err
+	}
+	// 重压缩的图片只有描述缓存，计数归到库里的原图。
+	cached := cachedCaption(digest)
+	if cached == "" {
+		return nil
+	}
+	reaction, subject, _ := strings.Cut(cached, "；")
+	_, err = l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=?
+		WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0 AND reaction=? AND subject=? LIMIT 1)
+		AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, reaction, subject, digest)
+	return err
+}
+
+func captionPath(digest string) string {
+	return filepath.Join(config.CacheDir, "caption", digest+".txt")
+}
+
+func cachedCaption(digest string) string {
+	path := captionPath(digest)
 	if cached, err := os.ReadFile(path); err == nil {
 		now := time.Now()
 		if err := os.Chtimes(path, now, now); err != nil {
 			log.Print(err)
 		}
-		return string(cached), nil
+		if len(cached) > 0 {
+			return string(cached)
+		}
 	} else if !os.IsNotExist(err) {
 		log.Print(err)
 	}
+	return ""
+}
+
+func (l *Library) Describe(ctx context.Context, group string, pic Picture, sticker bool) (string, *StickerInfo, error) {
+	data, input, ext := pic.Data, pic.Input, pic.Ext
+	path := captionPath(pic.Digest)
+	if caption := cachedCaption(pic.Digest); caption != "" {
+		return caption, nil, nil
+	}
+	select {
+	case captions <- struct{}{}:
+	case <-ctx.Done():
+		return "", nil, ctx.Err()
+	}
+	defer func() { <-captions }()
 	prompt := prompts.ImageCaption
 	if sticker {
 		prompt = prompts.StickerCaption
@@ -259,8 +416,9 @@ func (l *Library) Describe(ctx context.Context, group string, data []byte, input
 	}
 	result, err := l.Model.Generate(ctx, group, prompts.JsonSystemPrompt, prompt, input)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	var keep *StickerInfo
 	caption := cleanCaption(result.Get("caption").Str)
 	if sticker {
 		caption = cleanCaption(result.Get("reaction").Str)
@@ -277,53 +435,69 @@ func (l *Library) Describe(ctx context.Context, group string, data []byte, input
 			}
 		}
 		if caption != "" && result.Get("keep").Type == gjson.True && len(tags) > 0 {
-			encoded, err := json.Marshal(tags)
-			if err != nil {
-				return "", err
-			}
-			now := storage.Stamp(time.Now())
-			file := filepath.Join(l.Settings.DataDir, "stickers", digest+"."+ext)
-			if err := os.MkdirAll(filepath.Dir(file), 0750); err != nil {
-				return "", err
-			}
-			vector, model := l.mediaVector(ctx, caption)
-			if err := storage.Write(l.DB, func(tx *sql.Tx) error {
-				// 同一描述的重压缩图片只增加原记录的出现次数。
-				res, err := tx.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=?
-					WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0 AND reaction=? AND subject=? LIMIT 1)
-					AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, caption, subject, digest)
-				if err != nil {
-					return err
-				}
-				if n, err := res.RowsAffected(); err != nil || n > 0 {
-					return err
-				}
-				res, err = tx.Exec(`INSERT OR IGNORE INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,
-					embedding,embedding_model,blocked,created_at,seen_count,last_seen_at) VALUES(?,?,?,?,?,?,?,?,0,?,1,?)`,
-					digest, ext, caption, subject, string(encoded), "group:"+group, vector, model, now, now)
-				if err != nil {
-					return err
-				}
-				n, err := res.RowsAffected()
-				if err != nil || n == 0 {
-					return err
-				}
-				return os.WriteFile(file, data, 0600)
-			}); err != nil {
-				log.Print(err)
-			}
+			keep = &StickerInfo{caption, subject, tags}
 		}
-		if caption != "" && subject != "" {
-			caption += "；" + subject
+		if caption != "" {
+			caption = stickerCaption(caption, subject)
 		}
 	}
 	if caption == "" {
-		return "", errors.New("图片描述为空")
+		return "", nil, errors.New("图片描述为空")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
-		log.Print(err)
-	} else if err := os.WriteFile(path, []byte(caption), 0600); err != nil {
+	if err := writeAtomic(path, []byte(caption)); err != nil {
 		log.Print(err)
 	}
-	return caption, nil
+	return caption, keep, nil
+}
+
+func (l *Library) Collect(ctx context.Context, group string, pic Picture, info StickerInfo, quoted bool) error {
+	digest, ext, data := pic.Digest, pic.Ext, pic.Data
+	caption, subject := info.Reaction, info.Subject
+	encoded, err := json.Marshal(info.Tags)
+	if err != nil {
+		return err
+	}
+	var known bool
+	if err := l.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, digest).Scan(&known); err != nil || known {
+		return err
+	}
+	now := storage.Stamp(time.Now())
+	file := filepath.Join(l.Settings.DataDir, "stickers", digest+"."+ext)
+
+	vector, model := l.mediaVector(ctx, caption)
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return storage.Write(l.DB, func(tx *sql.Tx) error {
+		// 并发计算向量期间可能已被其他群收录或拉黑。
+		var twin string
+		err := tx.QueryRow(`SELECT digest FROM nyabot_stickers WHERE blocked=0 AND reaction=? AND subject=? LIMIT 1`, caption, subject).Scan(&twin)
+		if err == nil {
+			if !quoted && twin != digest {
+				_, err = tx.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=? WHERE digest=?
+				AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, twin, digest)
+			}
+			return err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		seen := 1
+		if quoted {
+			seen = 0
+		}
+		res, err := tx.Exec(`INSERT OR IGNORE INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,
+			embedding,embedding_model,blocked,created_at,seen_count,last_seen_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`,
+			digest, ext, caption, subject, string(encoded), "group:"+group, vector, model, now, seen, now)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
+		}
+		return writeAtomic(file, data)
+	})
 }

@@ -13,7 +13,6 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/images"
 	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
@@ -116,10 +115,11 @@ func (s *Session) MemberName(self int64, id string, known bool) string {
 func (s *Session) original(self int64, id string, faces map[string]string) messages.Message {
 	s.mu.Lock()
 	var stored messages.Message
-	for _, batch := range [][]messages.Message{s.pending, s.history} {
+	for _, batch := range s.messageBatches() {
 		for _, item := range batch {
 			if item.ID == id {
-				stored = item
+				stored = item.WithoutMarkers()
+				stored.Pictures = nil
 				break
 			}
 		}
@@ -166,8 +166,7 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 			text = stored.Content
 		}
 		if kind == "image" && text == "" {
-			text = fmt.Sprintf("[引用图片#%d]", len(result.Pictures)+1)
-			result.Pictures = append(result.Pictures, messages.Picture{Marker: text, URL: data.Get("url").Str, Sticker: data.Get("sub_type").Int() == 1, Quoted: true})
+			text = result.AddPicture(data, true, content.Raw)
 		}
 		result.Content += text
 	}
@@ -312,21 +311,17 @@ func (s *Session) expand(self int64, m messages.Message) error {
 	s.faces.Lock()
 	faces := s.faceNames
 	s.faces.Unlock()
-	imageText := func(url string) string {
+	imageText := func(part gjson.Result) string {
 		if len(pictures) >= 20 {
 			extra++
 			return "[图片]"
 		}
-		raw, err := s.Images.Fetch(s.ctx, url)
-		if err != nil {
-			s.Store.Warningf("转发图片读取失败: %v", err)
-			return "[图片下载失败]"
-		}
-		img, _, err := images.Prepare(raw)
+		pic, reason, err := s.Images.ReadPicture(s.ctx, part.Get("url").Str, part.Get("file_unique").String())
 		if err != nil {
 			s.Store.Warningf("转发图片处理失败: %v", err)
-			return "[图片]"
+			return cmp.Or(reason, "[图片]")
 		}
+		img := pic.Input
 		img.Label = fmt.Sprintf("图%d", len(pictures)+1)
 		pictures = append(pictures, img)
 		return "[" + img.Label + "]"
@@ -362,7 +357,7 @@ func (s *Session) expand(self int64, m messages.Message) error {
 				}
 				value := messages.SegmentText(kind, part, faces)
 				if kind == "image" && value == "" {
-					value = imageText(part.Get("url").Str)
+					value = imageText(part)
 				}
 				text.WriteString(value)
 			}
@@ -402,7 +397,7 @@ func (s *Session) expand(self int64, m messages.Message) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	for j, batch := range [][]messages.Message{s.pending, s.history} {
+	for j, batch := range s.messageBatches() {
 		for i, item := range batch {
 			if item.ID != m.ID || item.Content != "[合并转发]" {
 				continue
@@ -411,7 +406,7 @@ func (s *Session) expand(self int64, m messages.Message) error {
 			item.Substantive = true
 			item.Time = time.Now()
 			batch[i] = item
-			if j == 1 {
+			if j == 0 {
 				slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })
 				if err := storage.SaveMessage(s.DB, s.ID, item); err != nil {
 					return err

@@ -3,8 +3,9 @@ package images
 import (
 	"cmp"
 	"context"
-	"crypto/sha1"
+	"database/sql"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -14,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -26,22 +26,24 @@ type choice struct {
 	Vector                          []byte
 }
 
-func (l *Library) Block(ctx context.Context, url string) error {
-	data, err := l.Fetch(ctx, url)
+func (l *Library) Block(digest string) (bool, error) {
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	_, err := l.DB.Exec(`INSERT INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,embedding_model,blocked,created_at,seen_count)
+		VALUES(?,'','','','[]','','',1,?,0) ON CONFLICT(digest) DO UPDATE SET
+		blocked=1,ext='',reaction='',subject='',tags='[]',source='',embedding=NULL,embedding_model=''`, digest, storage.Stamp(time.Now()))
 	if err != nil {
-		return err
+		return false, err
 	}
-	digest := fmt.Sprintf("%x", sha1.Sum(data))
-	_, err = l.DB.Exec(`INSERT INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,embedding_model,blocked,created_at,seen_count)
-		VALUES(?,'','','','[]','','',1,?,0) ON CONFLICT(digest) DO UPDATE SET blocked=1,embedding=NULL`, digest, storage.Stamp(time.Now()))
+	files, err := filepath.Glob(filepath.Join(l.Settings.DataDir, "stickers", digest+".*"))
 	if err != nil {
-		return err
+		return false, err
 	}
-	for _, ext := range []string{"jpg", "png", "gif", "webp"} {
-		remove(filepath.Join(l.Settings.DataDir, "stickers", digest+"."+ext))
+	for _, file := range files {
+		remove(file)
 	}
-	remove(filepath.Join(config.CacheDir, "caption", digest+".txt"))
-	return nil
+	remove(captionPath(digest))
+	return len(files) > 0, nil
 }
 
 func remove(path string) {
@@ -50,25 +52,48 @@ func remove(path string) {
 	}
 }
 
-func (l *Library) DeletePhoto(group, id string) error {
-	m, found, err := storage.Original(l.DB, group, id)
+// 同一个文件可以属于多条相册记录，描述缓存还可能由两类媒体共用。
+// 调用方持有 mediaMu，确保检查和删除之间没有新的文件登记。
+func (l *Library) cleanup(digest, ext string, sticker bool) error {
+	var photoUsed, stickerUsed bool
+	err := l.DB.QueryRow(`SELECT EXISTS(SELECT 1 FROM nyabot_photos WHERE digest=?),
+		EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=? AND blocked=0)`, digest, digest).Scan(&photoUsed, &stickerUsed)
 	if err != nil {
 		return err
 	}
-	_, tail, ok := strings.Cut(m.Content, "[图片: ")
-	if !ok || !found || !strings.HasSuffix(tail, "]") {
-		return fmt.Errorf("引用消息无照片")
+	if sticker && !stickerUsed {
+		remove(filepath.Join(l.Settings.DataDir, "stickers", digest+"."+ext))
 	}
-	var digest string
-	err = l.DB.QueryRow(`DELETE FROM nyabot_photos WHERE id=(SELECT id FROM nyabot_photos WHERE caption=?
-		AND preset=(SELECT preset FROM nyabot_sessions WHERE id=?) ORDER BY last_sent_at DESC LIMIT 1) RETURNING digest`,
-		strings.TrimSuffix(tail, "]"), group).Scan(&digest)
-	if err != nil {
-		return err
+	if !sticker && !photoUsed {
+		remove(filepath.Join(l.Settings.DataDir, "photos", digest+".jpg"))
 	}
-	remove(filepath.Join(l.Settings.DataDir, "photos", digest+".jpg"))
-	remove(filepath.Join(config.CacheDir, "caption", digest+".txt"))
+	if !photoUsed && !stickerUsed {
+		remove(captionPath(digest))
+	}
 	return nil
+}
+
+func (l *Library) DeletePhoto(group, content string) (bool, error) {
+	caption, ok := strings.CutPrefix(content, "[图片: ")
+	if !ok {
+		return false, nil
+	}
+	caption, ok = strings.CutSuffix(caption, "]")
+	if !ok || caption == "" || strings.ContainsAny(caption, "[]") {
+		return false, nil
+	}
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
+	var digest string
+	err := l.DB.QueryRow(`DELETE FROM nyabot_photos WHERE id=(SELECT id FROM nyabot_photos WHERE caption=?
+		AND preset=(SELECT preset FROM nyabot_sessions WHERE id=?) ORDER BY last_sent_at DESC,id DESC LIMIT 1) RETURNING digest`, caption, group).Scan(&digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, l.cleanup(digest, "jpg", false)
 }
 
 func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string) {
@@ -81,10 +106,10 @@ func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string)
 }
 
 func (l *Library) selectMedia(ctx context.Context, filter string, queries []string, sticker bool) ([]choice, error) {
-	sql := `SELECT id,digest,kind,caption,'jpg',substr(created_at,1,10),substr(last_sent_at,1,10),embedding,embedding_model
+	sql := `SELECT id,digest,kind,caption,'','jpg',substr(created_at,1,10),substr(last_sent_at,1,10),embedding,embedding_model
 		FROM nyabot_photos WHERE preset=? ORDER BY last_sent_at DESC`
 	if sticker {
-		sql = `SELECT 0,digest,'sticker',reaction,ext,'',coalesce(last_sent_at,''),embedding,embedding_model FROM nyabot_stickers
+		sql = `SELECT 0,digest,'sticker',reaction,subject,ext,'',coalesce(last_sent_at,''),embedding,embedding_model FROM nyabot_stickers
 			WHERE blocked=0 AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?) ORDER BY last_sent_at`
 	}
 	rows, err := l.DB.Query(sql, filter)
@@ -95,8 +120,12 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 	var matches []choice
 	for rows.Next() {
 		var c choice
-		if err := rows.Scan(&c.ID, &c.Digest, &c.Kind, &c.Caption, &c.Ext, &c.Created, &c.Last, &c.Vector, &c.Model); err != nil {
+		var subject string
+		if err := rows.Scan(&c.ID, &c.Digest, &c.Kind, &c.Caption, &subject, &c.Ext, &c.Created, &c.Last, &c.Vector, &c.Model); err != nil {
 			return nil, err
+		}
+		if sticker {
+			c.Caption = stickerCaption(c.Caption, subject)
 		}
 		matches = append(matches, c)
 	}
@@ -227,9 +256,9 @@ func (l *Library) Prune(sticker bool) error {
 	now := time.Now()
 	query := `DELETE FROM nyabot_photos WHERE last_sent_at<? RETURNING digest,'jpg'`
 	args := []any{storage.Stamp(now.AddDate(0, 0, -180))}
-	folder := "photos"
+	l.mediaMu.Lock()
+	defer l.mediaMu.Unlock()
 	if sticker {
-		folder = "stickers"
 		query = `DELETE FROM nyabot_stickers WHERE blocked=0 AND source LIKE 'group:%' AND
 			((seen_count<=1 AND last_sent_at IS NULL AND created_at<=?) OR max(last_seen_at,coalesce(last_sent_at,''))<=?)
 			RETURNING digest,ext`
@@ -240,21 +269,23 @@ func (l *Library) Prune(sticker bool) error {
 		return err
 	}
 	defer rows.Close()
-	var files []string
+	type file struct{ digest, ext string }
+	var files []file
 	for rows.Next() {
-		var digest, ext string
-		if err := rows.Scan(&digest, &ext); err != nil {
+		var f file
+		if err := rows.Scan(&f.digest, &f.ext); err != nil {
 			return err
 		}
-		files = append(files, filepath.Join(l.Settings.DataDir, folder, digest+"."+ext))
+		files = append(files, f)
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, path := range files {
-		if err := os.Remove(path); err != nil {
-			log.Print(err)
+	var failures []error
+	for _, f := range files {
+		if err := l.cleanup(f.digest, f.ext, sticker); err != nil {
+			failures = append(failures, err)
 		}
 	}
-	return nil
+	return errors.Join(failures...)
 }
