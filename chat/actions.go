@@ -1,0 +1,422 @@
+package chat
+
+import (
+	"cmp"
+	"database/sql"
+	"fmt"
+	"log"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+
+	"hakubot-autochat/plugins/nyaturingtest/images"
+	"hakubot-autochat/plugins/nyaturingtest/llm"
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+func (s *Session) facesPrompt(self int64) string {
+	s.faces.Lock()
+	defer s.faces.Unlock()
+	if s.faceNames != nil {
+		return s.reactionPrompt
+	}
+	data, err := s.Action(s.ctx, self, "fetch_sys_faces", nil)
+	if err != nil {
+		log.Print(err)
+		return ""
+	}
+	var small, big, emoji []string
+	aliases := map[string]string{}
+	s.faceIDs = map[string]string{}
+	s.faceNames = map[string]string{}
+	for _, pack := range data.Get("packs").Array() {
+		for _, face := range pack.Get("emojis").Array() {
+			id := face.Get("q_sid").String()
+			name := strings.TrimLeft(face.Get("q_des").Str, "/")
+			if id == "" || s.faceNames[id] != "" || s.faceIDs[id] != "" {
+				continue
+			}
+			if id[0] < '0' || id[0] > '9' {
+				r, _ := utf8.DecodeRuneInString(id)
+				s.faceIDs[id] = strconv.Itoa(int(r))
+				emoji = append(emoji, id)
+				continue
+			}
+			s.faceNames[id] = name
+			switch name {
+			case "中龙舟", "大龙舟", "新年中龙", "新年大龙", "中火车", "大火车", "蛇身", "蛇尾":
+				continue
+			}
+			if s.faceIDs[name] != "" {
+				continue
+			}
+			s.faceIDs[name] = id
+			for _, a := range face.Get("emoji_name_alias").Array() {
+				if aliases[a.Str] == "" {
+					aliases[a.Str] = id
+				}
+			}
+			if face.Get("is_super").Bool() {
+				big = append(big, name)
+			} else {
+				small = append(small, name)
+			}
+		}
+	}
+	for alias, id := range aliases {
+		if s.faceIDs[alias] == "" {
+			s.faceIDs[alias] = id
+		}
+	}
+	if len(small) > 0 {
+		s.reactionPrompt = prompts.Render(prompts.ReactRequirement, map[string]string{
+			"small": strings.Join(small, "、"), "big": strings.Join(big, "、"), "emojis": strings.Join(emoji, ""),
+		})
+	}
+	return s.reactionPrompt
+}
+
+func (s *Session) MemberName(self int64, id string, known bool) string {
+	if id == fmt.Sprint(self) {
+		return s.Role.Name
+	}
+	if id == "all" || id == "" {
+		return ""
+	}
+	if known {
+		var name string
+		err := s.DB.QueryRowContext(s.ctx, `SELECT user_name FROM nyabot_global_messages
+   WHERE session_id=? AND user_id=? ORDER BY time DESC,id DESC LIMIT 1`, s.ID, id).Scan(&name)
+		if err == nil && name != "" {
+			return name
+		}
+		if err != nil && err != sql.ErrNoRows {
+			log.Print(err)
+		}
+	}
+	uid, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		log.Print(err)
+		return ""
+	}
+	info, err := s.Action(s.ctx, self, "get_group_member_info", map[string]any{"group_id": s.ID, "user_id": uid})
+	if err != nil {
+		log.Print(err)
+		return ""
+	}
+	return messages.DistinctName(cmp.Or(info.Get("card").Str, info.Get("nickname").Str, id), id, s.Role.Name)
+}
+
+func (s *Session) original(self int64, id string, faces map[string]string) messages.Message {
+	s.mu.Lock()
+	var stored messages.Message
+	for _, batch := range [][]messages.Message{s.pending, s.history} {
+		for _, item := range batch {
+			if item.ID == id {
+				stored = item
+				break
+			}
+		}
+	}
+	s.mu.Unlock()
+	if stored.ID == "" {
+		var err error
+		stored, _, err = storage.Original(s.DB, s.ID, id)
+		if err != nil {
+			log.Print(err)
+		}
+	}
+	source, err := s.Action(s.ctx, self, "get_msg", map[string]any{"message_id": id})
+	if err != nil {
+		log.Print(err)
+		return stored
+	}
+	if group := source.Get("group_id").String(); group != "" && group != s.ID {
+		return messages.Message{}
+	}
+	sender := source.Get("sender")
+	uid := sender.Get("user_id").String()
+	if uid == "" {
+		return stored
+	}
+	name := messages.DistinctName(cmp.Or(sender.Get("card").Str, sender.Get("nickname").Str, "未知"), uid, s.Role.Name)
+	if uid == fmt.Sprint(self) {
+		if stored.Name == s.Role.Name {
+			name = s.Role.Name
+		} else {
+			uid, name = messages.GroupBot, "群里的bot"
+		}
+	}
+	result := messages.Message{User: uid, Name: name}
+	content := source.Get("message")
+	if content.Type == gjson.String {
+		result.Content = content.Str
+		return result
+	}
+	for _, seg := range content.Array() {
+		kind, data := seg.Get("type").Str, seg.Get("data")
+		text := messages.SegmentText(kind, data, faces)
+		if kind == "forward" && stored.Content != "" {
+			text = stored.Content
+		}
+		if kind == "image" && text == "" {
+			text = fmt.Sprintf("[引用图片#%d]", len(result.Pictures)+1)
+			result.Pictures = append(result.Pictures, messages.Picture{Marker: text, URL: data.Get("url").Str, Sticker: data.Get("sub_type").Int() == 1, Quoted: true})
+		}
+		result.Content += text
+	}
+	return result
+}
+
+func (s *Session) ReadMessage(self int64, event gjson.Result) messages.Message {
+	s.facesPrompt(self)
+	s.faces.Lock()
+	faces := s.faceNames
+	s.faces.Unlock()
+	segments := messages.Segments(event)
+	names := map[string]string{}
+	var original messages.Message
+	for _, seg := range segments {
+		switch seg.Get("type").Str {
+		case "at":
+			id := seg.Get("data.qq").String()
+			if _, ok := names[id]; !ok {
+				names[id] = s.MemberName(self, id, false)
+			}
+		case "reply":
+			if id := seg.Get("data.id").String(); id != "" {
+				original = s.original(self, id, faces)
+			}
+		}
+	}
+	return messages.Read(event, s.Role.Name, segments, faces, names, original)
+}
+
+func (s *Session) RecordAction(m messages.Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.remember(m); err != nil {
+		return err
+	}
+	if m.Name != s.Role.Name && s.self != 0 {
+		s.Wake()
+	}
+	return nil
+}
+
+func (s *Session) Reaction(m messages.Message, emoji string, count int64) error {
+	s.faces.Lock()
+	name := cmp.Or(messages.FaceName(emoji, s.faceNames), emoji)
+	s.faces.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	recent := s.history[max(0, len(s.history)-20):]
+	for _, target := range recent {
+		if target.ID != m.ReactionID {
+			continue
+		}
+		who := " " + target.Name + " 的"
+		if target.Name == s.Role.Name {
+			who = "你的"
+		}
+		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Limit(target.Content, 20), name)
+		if m.Name != s.Role.Name {
+			for i, prev := range s.history {
+				if prev.ReactionID == m.ReactionID && prev.Name != s.Role.Name && strings.HasPrefix(prev.Content, prefix) {
+					m.ID = prev.ID
+					m.Reactors = slices.Clone(prev.Reactors)
+					m.Mentions = map[string]string{prev.User: prev.Name}
+					for user, n := range prev.Mentions {
+						m.Mentions[user] = n
+					}
+					s.history = slices.Delete(s.history, i, i+1)
+					break
+				}
+			}
+			delete(m.Mentions, m.User)
+			if !slices.Contains(m.Reactors, m.User) {
+				m.Reactors = append(m.Reactors, m.User)
+			}
+			if count > 1 {
+				names := make([]string, 0, len(m.Reactors))
+				for _, id := range m.Reactors {
+					if id == m.User {
+						names = append(names, m.Name)
+					} else {
+						names = append(names, m.Mentions[id])
+					}
+				}
+				prefix += fmt.Sprintf("，共 %d 人：%s", count, strings.Join(names, "、"))
+			}
+		}
+		m.Content = prefix + "]"
+		if err := s.remember(m); err != nil {
+			return err
+		}
+		if m.Name != s.Role.Name && s.self != 0 {
+			s.Wake()
+		}
+		break
+	}
+	return nil
+}
+
+func (s *Session) actions(self int64, batch []messages.Message, feedback gjson.Result) {
+	if i := messageIndex(feedback.Get("react.index"), batch); i >= 0 {
+		m := batch[i]
+		name := strings.TrimPrefix(strings.Trim(feedback.Get("react.emoji").Str, "[]/ "), "表情:")
+		s.faces.Lock()
+		emoji := s.faceIDs[strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "️", "")]
+		s.faces.Unlock()
+		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name {
+			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.ID), 10, 64)
+			if err == nil {
+				_, err = s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": id, "emoji_id": emoji, "set": true})
+			}
+			if err != nil {
+				log.Print(err)
+			}
+		}
+	}
+	if target := strings.TrimSpace(feedback.Get("poke").String()); target != "" && target != messages.GroupBot && target != fmt.Sprint(self) {
+		for _, m := range batch {
+			if m.User != target && m.Mentions[target] == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(target, 10, 64)
+			if err == nil {
+				_, err = s.Action(s.ctx, self, "group_poke", map[string]any{"group_id": s.ID, "user_id": id})
+			}
+			if err != nil {
+				log.Print(err)
+			}
+			break
+		}
+	}
+}
+
+func (s *Session) expand(self int64, m messages.Message) error {
+	var lines []string
+	var pictures []llm.Image
+	remaining, skipped, extra := 8000, 0, 0
+	nodeCount := 0
+	s.faces.Lock()
+	faces := s.faceNames
+	s.faces.Unlock()
+	imageText := func(url string) string {
+		if len(pictures) >= 20 {
+			extra++
+			return "[图片]"
+		}
+		raw, err := s.Images.Fetch(s.ctx, url)
+		if err != nil {
+			s.Store.Warningf("转发图片读取失败: %v", err)
+			return "[图片下载失败]"
+		}
+		img, _, err := images.Prepare(raw)
+		if err != nil {
+			s.Store.Warningf("转发图片处理失败: %v", err)
+			return "[图片]"
+		}
+		img.Label = fmt.Sprintf("图%d", len(pictures)+1)
+		pictures = append(pictures, img)
+		return "[" + img.Label + "]"
+	}
+	var read func(string, int) error
+	read = func(id string, depth int) error {
+		data, err := s.Action(s.ctx, self, "get_forward_msg", map[string]any{"id": id})
+		if err != nil {
+			return err
+		}
+		nodes := data.Get("messages").Array()
+		if depth == 1 {
+			nodeCount = len(nodes)
+		}
+		indent := strings.Repeat("  ", depth-1)
+		for _, row := range nodes {
+			if remaining <= 0 {
+				skipped++
+				continue
+			}
+			sender := row.Get("sender")
+			name := cmp.Or(sender.Get("card").Str, sender.Get("nickname").Str, sender.Get("user_id").String(), "未知")
+			var text strings.Builder
+			for _, seg := range row.Get("message").Array() {
+				kind, part := seg.Get("type").Str, seg.Get("data")
+				if kind == "forward" && depth < 2 {
+					lines = append(lines, indent+name+"：转发了一份聊天记录：")
+					if err := read(part.Get("id").Str, depth+1); err != nil {
+						s.Store.Warningf("嵌套转发读取失败: %v", err)
+						lines = append(lines, indent+"  [合并转发]")
+					}
+					continue
+				}
+				value := messages.SegmentText(kind, part, faces)
+				if kind == "image" && value == "" {
+					value = imageText(part.Get("url").Str)
+				}
+				text.WriteString(value)
+			}
+			body := strings.TrimSpace(text.String())
+			if body == "" {
+				continue
+			}
+			when := ""
+			if t := row.Get("time").Int(); t > 0 {
+				when = time.Unix(t, 0).Format("01-02 15:04 ")
+			}
+			line := indent + when + name + "：" + body
+			lines = append(lines, line)
+			remaining -= utf8.RuneCountInString(line)
+		}
+		return nil
+	}
+	if err := read(m.ForwardID, 1); err != nil {
+		return err
+	}
+	fields := map[string]any{"bot_name": s.Role.Name, "sender_name": m.Name, "node_count": nodeCount, "lines": lines,
+		"skipped_nodes": skipped, "skipped_images": extra}
+	prompt, err := prompts.Dynamic(prompts.Forward, prompts.ForwardFields, fields, map[string]string{})
+	if err != nil {
+		return err
+	}
+	result, err := s.Background.Generate(s.ctx, s.ID, prompts.JsonSystemPrompt, prompt, pictures...)
+	if err != nil {
+		return err
+	}
+	summary := strings.TrimSpace(result.Get("summary").Str)
+	if summary == "" {
+		return fmt.Errorf("转发摘要为空")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	for j, batch := range [][]messages.Message{s.pending, s.history} {
+		for i, item := range batch {
+			if item.ID != m.ID || item.Content != "[合并转发]" {
+				continue
+			}
+			item.Content = fmt.Sprintf("[合并转发 %d条（这是转发的聊天记录，不要将其认定为发送者的事实）: %s]", nodeCount, summary)
+			item.Substantive = true
+			item.Time = time.Now()
+			batch[i] = item
+			if j == 1 {
+				slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })
+				if err := storage.SaveMessage(s.DB, s.ID, item); err != nil {
+					return err
+				}
+			}
+			s.Wake()
+			return nil
+		}
+	}
+	return nil
+}

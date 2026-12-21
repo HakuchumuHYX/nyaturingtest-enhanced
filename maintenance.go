@@ -1,0 +1,118 @@
+package nyaturingtest
+
+import (
+	"encoding/json"
+	"log"
+	"maps"
+	"os"
+	"path/filepath"
+	"time"
+
+	"hakubot-autochat/plugins/nyaturingtest/config"
+	"hakubot-autochat/plugins/nyaturingtest/memory"
+	"hakubot-autochat/plugins/nyaturingtest/persona"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+func (p *Plugin) maintain() {
+	start := time.Now()
+	p.mu.RLock()
+	sessions := maps.Clone(p.sessions)
+	p.mu.RUnlock()
+	groups := map[string][]persona.Group{}
+	failures := []string{}
+	groupStats := map[string]memory.DigestStats{}
+	personaStats := map[string]*persona.GrowthStats{}
+	record := func(err error) {
+		if err != nil {
+			log.Print(err)
+			p.Store.Diagnostic("ERROR", err.Error())
+			failures = append(failures, err.Error())
+		}
+	}
+	for id, s := range sessions {
+		if s.Role.Name == "" {
+			continue
+		}
+		preset := s.Snapshot().Preset
+		groups[preset] = append(groups[preset], persona.Group{ID: id, Context: s.Context()})
+		stats, err := s.Maintain()
+		groupStats[id] = stats
+		record(err)
+	}
+	roles := config.Presets()
+	for preset, list := range groups {
+		if role, ok := roles[preset]; ok {
+			stats := &persona.GrowthStats{}
+			personaStats[preset] = stats
+			record(p.Timeline.Grow(p.ctx, preset, role, list, stats))
+			record(p.Timeline.RefreshFeed(p.ctx, preset, role, stats))
+		}
+	}
+	stamp := storage.Stamp(time.Now())
+	remove := func(query string) *int64 {
+		result, err := p.DB.ExecContext(p.ctx, query, stamp)
+		if err != nil {
+			record(err)
+			return nil
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			record(err)
+			return nil
+		}
+		return &n
+	}
+	var deleted *int64
+	if len(failures) == 0 {
+		deleted = remove(`DELETE FROM nyabot_memories WHERE expires_at<=?`)
+	}
+	forgotten := remove(`DELETE FROM nyabot_threads WHERE forget_at<=?`)
+	index := memory.Index{DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
+	var filled, pending int
+	record(index.Fill(p.ctx, &filled))
+	record(p.DB.QueryRowContext(p.ctx, `SELECT count(*) FROM nyabot_memories WHERE embedding IS NULL`).Scan(&pending))
+	for _, s := range sessions {
+		record(s.Refresh())
+	}
+	status := "ok"
+	if len(failures) > 0 || pending > 0 {
+		status = "partial"
+	}
+	detail, err := json.Marshal(map[string]any{
+		"errors": failures, "groups": groupStats, "personas": personaStats, "threads_forgotten": forgotten,
+		"memories": map[string]any{"deleted": deleted, "filled": filled, "pending": pending},
+	})
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	p.Store.Record(`INSERT INTO autochat_maintenance_runs(started_at_ms,finished_at_ms,status,detail_json)
+		VALUES(?,?,?,?)`, start.UnixMilli(), time.Now().UnixMilli(), status, string(detail))
+}
+
+func pruneCache() {
+	for folder, days := range map[string]int{"raw": 2, "caption": 30} {
+		dir := filepath.Join(config.CacheDir, folder)
+		files, err := os.ReadDir(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			log.Print(err)
+			continue
+		}
+		for _, entry := range files {
+			info, err := entry.Info()
+			if err != nil {
+				log.Print(err)
+				continue
+			}
+			if info.Mode().IsRegular() && info.ModTime().Before(time.Now().AddDate(0, 0, -days)) {
+				if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+					log.Print(err)
+				}
+			}
+		}
+	}
+}

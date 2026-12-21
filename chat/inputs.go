@@ -1,0 +1,267 @@
+package chat
+
+import (
+	"cmp"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+func Mood(state storage.State, human bool) string {
+	m := settle(state, time.Now())
+	tier := func(value, high, low float64) int {
+		switch {
+		case value > high:
+			return 0
+		case value > low:
+			return 1
+		case value >= -low:
+			return 2
+		case value >= -high:
+			return 3
+		default:
+			return 4
+		}
+	}
+	words, sep := prompts.MoodForModel, "；"
+	if human {
+		words, sep = prompts.MoodForPeople, "，"
+	}
+	levels := []int{tier(m[0], .6, .2), tier(m[1], .65, .4), tier(m[2], .5, .15)}
+	var parts []string
+	for i, index := range levels {
+		if word := words[i][index]; word != "" {
+			parts = append(parts, word)
+		}
+	}
+	return strings.Join(parts, sep)
+}
+
+func (s *Session) InvalidateGroupInfo() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.groupInfoAt = time.Time{}
+}
+
+func (s *Session) refreshGroupInfo() string {
+	s.mu.Lock()
+	self, info := s.self, s.groupInfo
+	if self == 0 || time.Since(s.groupInfoAt) < time.Hour {
+		s.mu.Unlock()
+		return info
+	}
+	s.groupInfoAt = time.Now()
+	s.mu.Unlock()
+	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": s.ID, "no_cache": true})
+	if err != nil {
+		log.Print(err)
+		info = ""
+	} else {
+		count := func(key string) string {
+			value := data.Get(key)
+			if value.Value() == nil {
+				return "None"
+			}
+			return value.String()
+		}
+		info = fmt.Sprintf("群名 %s；现在 %s 人，上限 %s", data.Get("group_name").Str, count("member_count"), count("max_member_count"))
+	}
+	s.mu.Lock()
+	s.groupInfo = info
+	s.mu.Unlock()
+	return info
+}
+
+func groupHeat(history []messages.Message, bot string, now time.Time) string {
+	speakers := map[string]bool{}
+	partners := map[string]int{}
+	names := map[string]string{}
+	var order []string
+	last := ""
+	own, others, turns := 0, 0, 0
+	speaking := false
+	for _, m := range history {
+		if !m.Time.After(now.Add(-15 * time.Minute)) {
+			continue
+		}
+		if m.Name != bot {
+			last = cmp.Or(m.User, m.Name)
+			speakers[last] = true
+			names[last] = m.Name
+			others++
+			speaking = false
+			continue
+		}
+		own++
+		if speaking {
+			continue
+		}
+		turns++
+		speaking = true
+		if last != "" {
+			if partners[last] == 0 {
+				order = append(order, last)
+			}
+			partners[last]++
+		}
+	}
+	heat := fmt.Sprintf("近15分钟群友 %d 条、%d 人在说话", others, len(speakers))
+	if own == 0 {
+		return heat + "；你一句没说"
+	}
+	heat += fmt.Sprintf("；你开口 %d 次、共 %d 条", turns, own)
+	top := ""
+	for _, id := range order {
+		if partners[id] > partners[top] {
+			top = id
+		}
+	}
+	if partners[top] >= 2 {
+		heat += fmt.Sprintf("，其中 %d 次是在接 %s 的话", partners[top], names[top])
+	}
+	return heat
+}
+
+func calendarDay(t time.Time) time.Time {
+	y, m, d := t.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+type profile struct {
+	User     string `json:"user_id,omitempty"`
+	Name     string `json:"name"`
+	Affinity *int   `json:"affinity,omitempty"`
+	Relation string `json:"relation,omitempty"`
+	Summary  string `json:"summary"`
+	Days     *int   `json:"last_seen_days"`
+}
+
+func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
+	seen := map[string]bool{}
+	result := []profile{}
+	names := map[string]string{}
+	for _, m := range unread {
+		names[m.User] = m.Name
+	}
+	for _, m := range unread {
+		if m.Name == s.Role.Name || m.User == messages.GroupBot || seen[m.User] {
+			continue
+		}
+		seen[m.User] = true
+		var summary, last, updated string
+		var affinity float64
+		err := s.DB.QueryRow(`SELECT summary,affinity,coalesce(last_interaction_at,''),cast(affinity_updated_at as text)
+			FROM nyabot_user_profiles WHERE session_id=? AND user_id=?`, s.ID, m.User).Scan(&summary, &affinity, &last, &updated)
+		if err != nil && err != sql.ErrNoRows {
+			log.Print(err)
+			continue
+		}
+		var days *int
+		if last != "" {
+			t, err := storage.ParseTime(last)
+			if err != nil {
+				log.Print(err)
+			} else {
+				days = new(int(calendarDay(now).Sub(calendarDay(t)).Hours() / 24))
+			}
+		}
+		if affinity < 0 {
+			t, err := storage.ParseTime(updated)
+			if err != nil {
+				log.Print(err)
+			} else {
+				affinity = settledAffinity(affinity, t, now)
+			}
+		}
+		result = append(result, profile{User: m.User, Name: names[m.User], Summary: summary, Affinity: new(int(math.RoundToEven(affinity))), Days: days})
+	}
+	return result
+}
+
+type promptMessage struct {
+	Time    string `json:"time,omitempty"`
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+}
+
+type speaker struct {
+	Index    int               `json:"index"`
+	User     string            `json:"user_id"`
+	Name     string            `json:"user_name"`
+	Mentions map[string]string `json:"mentioned,omitempty"`
+}
+
+func recentMessages(previous []messages.Message) []promptMessage {
+	recent := []promptMessage{}
+	remaining := 2400
+	for i := len(previous) - 1; i >= 0 && remaining > 0 && len(recent) < 20; i-- {
+		m := previous[i]
+		content := prompts.Limit(m.Content, remaining)
+		recent = append(recent, promptMessage{Time: m.Time.Format("15:04"), Name: m.Name, Content: content})
+		remaining -= utf8.RuneCountInString(content)
+	}
+	slices.Reverse(recent)
+	return recent
+}
+
+func (s *Session) inputs(state storage.State, previous, unread []messages.Message, now time.Time) map[string]any {
+	knowledge := []string{}
+	for _, line := range s.Role.Knowledges {
+		if strings.TrimSpace(line) != "" {
+			knowledge = append(knowledge, "【设定/knowledge】 "+strings.TrimSpace(line))
+		}
+	}
+	slices.Sort(knowledge)
+	recent := recentMessages(previous)
+	newMsgs := []promptMessage{}
+	speakers := []speaker{}
+	for i, m := range unread {
+		newMsgs = append(newMsgs, promptMessage{Time: m.Time.Format("15:04"), ID: m.User, Name: m.Name, Content: m.Content})
+		speakers = append(speakers, speaker{i, m.User, m.Name, m.Mentions})
+	}
+	s.mu.Lock()
+	history := slices.Clone(s.history)
+	s.mu.Unlock()
+	replies := []string{}
+	for _, m := range history[max(0, len(history)-20):] {
+		if m.Name == s.Role.Name && !m.Action() {
+			replies = append(replies, m.Content)
+		}
+	}
+	// 保留 VAD 的轴顺序和浮点小数位，避免改变动态输入文本。
+	m := settle(state, now)
+	var axes [3]json.Number
+	for i, value := range m {
+		text := strings.TrimSuffix(strconv.FormatFloat(value, 'f', 2, 64), "0")
+		axes[i] = json.Number(text)
+	}
+	emotion := struct {
+		Valence   json.Number `json:"valence"`
+		Arousal   json.Number `json:"arousal"`
+		Dominance json.Number `json:"dominance"`
+	}{axes[0], axes[1], axes[2]}
+	return map[string]any{
+		"bot_name": s.Role.Name, "appearance": s.Role.Appearance, "profile": s.Role.Profile,
+		"bottom_lines": s.Role.BottomLines, "self_life": state.Life, "self_in_group": state.Layer,
+		"presets": knowledge, "group_notes": state.Notes, "group_info": s.refreshGroupInfo(),
+		"related_profiles": s.profiles(unread, now), "search_result": []string{}, "threads": []string{},
+		"summary": prompts.Limit(state.Summary, 1200), "missed": []string{}, "recent_msgs": recent,
+		"new_msgs": newMsgs, "new_msg_speakers": speakers, "time_info": prompts.TimeInfo(now),
+		"emotion":           emotion,
+		"group_heat":        groupHeat(history, s.Role.Name, now),
+		"my_recent_replies": replies[max(0, len(replies)-6):], "focus": nil, "recalled_history": "无",
+		"diary": []string{}, "plan": "", "web_results": []string{}, "feed": []string{}, "today": []string{}, "now": "", "weather": "",
+	}
+}

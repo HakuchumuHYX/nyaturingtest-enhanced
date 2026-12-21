@@ -1,0 +1,155 @@
+package chat
+
+import (
+	"database/sql"
+	"log"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tidwall/gjson"
+
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+func settle(state storage.State, now time.Time) [3]float64 {
+	hours := max(0, now.Sub(state.Updated).Hours())
+	return [3]float64{
+		state.Mood[0] * math.Exp(-.3*hours),
+		.3 + (state.Mood[1]-.3)*math.Exp(-.5*hours),
+		state.Mood[2] * math.Exp(-.25*hours),
+	}
+}
+
+func settledAffinity(level float64, updated, now time.Time) float64 {
+	return level * math.Exp2(-max(0, now.Sub(updated).Hours())/72)
+}
+
+func emotion(current [3]float64, raw gjson.Result) ([3]float64, bool) {
+	valid := false
+	for i, key := range []string{"valence", "arousal", "dominance"} {
+		v := raw.Get(key)
+		if !v.Exists() {
+			continue
+		}
+		target, err := strconv.ParseFloat(strings.TrimSpace(v.String()), 64)
+		if v.Type == gjson.True || v.Type == gjson.False {
+			target, err = v.Float(), nil
+		}
+		if err != nil || math.IsNaN(target) || math.IsInf(target, 0) {
+			log.Printf("无效心情字段 %s: %v", key, err)
+			return current, false
+		}
+		lower := -1.0
+		if i == 1 {
+			lower = 0
+		}
+		current[i] = max(lower, min(1, current[i]+max(-.3, min(.3, target-current[i]))))
+		valid = true
+	}
+	return current, valid
+}
+
+func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbing, glancing bool) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return false, err
+	}
+	now := time.Now()
+	state := s.state
+	mood, valid := emotion(settle(state, now), feedback.Get("new_emotion"))
+	if !valid && !climbing {
+		return false, nil
+	}
+	if valid {
+		state.Mood = mood
+		state.Updated = now
+		if summary := feedback.Get("summary"); summary.Exists() && summary.Type != gjson.Null {
+			text := []rune(summary.String())
+			state.Summary = string(text[:min(len(text), 1200)])
+		}
+	}
+	until := unread[len(unread)-1].Time
+	if until.After(state.Read) {
+		state.Read = until
+	}
+	if !glancing {
+		state.Climbed = until
+	}
+	err := storage.Write(s.DB, func(tx *sql.Tx) error {
+		var climbed any
+		if !state.Climbed.IsZero() {
+			climbed = storage.Stamp(state.Climbed)
+		}
+		_, err := tx.Exec(`UPDATE nyabot_sessions SET valence=?,arousal=?,dominance=?,emotion_updated_at=?,
+			chat_summary=?,last_read_time=?,climbed_until=? WHERE id=?`, state.Mood[0], state.Mood[1], state.Mood[2],
+			storage.Stamp(state.Updated), state.Summary, storage.Stamp(state.Read), climbed, s.ID)
+		if err != nil || climbing {
+			return err
+		}
+		counts := map[string]int{}
+		for _, m := range unread {
+			if m.User != messages.GroupBot && m.Name != s.Role.Name {
+				counts[m.User]++
+			}
+		}
+		changes := feedback.Get("affinity_changes").Map()
+		for user, count := range counts {
+			var level float64
+			var updated string
+			err := tx.QueryRow(`SELECT affinity, cast(affinity_updated_at AS text) FROM nyabot_user_profiles
+				WHERE session_id=? AND user_id=?`, s.ID, user).Scan(&level, &updated)
+			if err != nil && err != sql.ErrNoRows {
+				return err
+			}
+			if level < 0 {
+				last, err := storage.ParseTime(updated)
+				if err != nil {
+					return err
+				}
+				level = settledAffinity(level, last, now)
+			}
+			change := changes[user]
+			delta := change.Int()
+			if change.Type == gjson.String {
+				var parseErr error
+				delta, parseErr = strconv.ParseInt(strings.TrimSpace(change.Str), 10, 64)
+				if parseErr != nil {
+					log.Printf("好感度变化无效: %v", parseErr)
+					delta = 0
+				}
+			}
+			level = max(-100, min(100, level+float64(max(-5, min(5, delta)))))
+			stamp := storage.Stamp(now)
+			_, err = tx.Exec(`INSERT INTO nyabot_user_profiles(session_id,user_id,interaction_count,
+				first_interaction_at,last_interaction_at,affinity,affinity_updated_at,summary)
+				VALUES (?,?,?,?,?,?,?,'') ON CONFLICT(session_id,user_id) DO UPDATE SET
+				interaction_count=interaction_count+excluded.interaction_count,
+				first_interaction_at=coalesce(first_interaction_at,excluded.first_interaction_at),
+				last_interaction_at=excluded.last_interaction_at,affinity=excluded.affinity,
+				affinity_updated_at=excluded.affinity_updated_at`, s.ID, user, count, stamp, stamp, level, stamp)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
+		s.state = state
+	}
+	return valid, err
+}
+
+func messageIndex(raw gjson.Result, batch []messages.Message) int {
+	if raw.Type != gjson.Number {
+		return -1
+	}
+	index, err := strconv.Atoi(raw.Raw)
+	if err != nil || index < 0 || index >= len(batch) {
+		return -1
+	}
+	return index
+}

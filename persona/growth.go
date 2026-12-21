@@ -1,0 +1,787 @@
+package persona
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"log"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+
+	"hakubot-autochat/plugins/nyaturingtest/config"
+	"hakubot-autochat/plugins/nyaturingtest/external"
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+type Group struct {
+	ID      string
+	Context context.Context
+}
+
+type layer struct {
+	Group
+	text, until string
+	journal     []string
+	result      gjson.Result
+}
+
+func bullets(lines []string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	return "- " + strings.Join(lines, "\n- ")
+}
+
+type dayMessage struct {
+	minute, user, name, content string
+	author                      string
+	ref                         int
+	reply                       string
+	referenced                  bool
+}
+
+// 保留消息内部的空格，用户输入的换行、角色标记和序号按正文显示。
+var escapeMaterial = strings.NewReplacer(
+	`\`, `\\`, "\r\n", "↵", "\r", "↵", "\n", "↵", "\u2028", "↵", "\u2029", "↵",
+	"↵", `\↵`, "↪", `\↪`, "#", `\#`, "/", `\/`, "【", `\【`, "】", `\】`,
+)
+
+func prepareMessages(batch []dayMessage, bot string) {
+	// 同一群名片可能对应多人，临时编号只在当天使用。
+	names := map[string]map[string]int{}
+	anonymous := map[string]int{}
+	for _, m := range batch {
+		if names[m.name] == nil {
+			names[m.name] = map[string]int{}
+		}
+		ids := names[m.name]
+		if ids[m.user] == 0 {
+			ids[m.user] = len(ids) + 1
+		}
+	}
+	// 库里只有引用文本。重复出现的原文无法定位，保留完整引用。
+	type source struct{ name, text string }
+	prior := map[source]int{}
+	for i := range batch {
+		m := &batch[i]
+		switch {
+		case m.user == messages.GroupBot:
+			m.author = "【群里的bot】"
+		case m.name == bot:
+			m.author = "【角色本人】"
+		default:
+			name := m.name
+			if m.user != "" {
+				if name == messages.DistinctName(bot, m.user, bot) || name == messages.DistinctName("群里的bot", m.user, bot) {
+					name = ""
+				}
+			}
+			if name == m.user || name == "" {
+				if anonymous[m.user] == 0 || m.user == "" {
+					anonymous[m.user] = i + 1
+				}
+				name = fmt.Sprintf("群友·%d", anonymous[m.user])
+			}
+			m.author = escapeMaterial.Replace(name)
+			if ids := names[m.name]; len(ids) > 1 {
+				m.author += fmt.Sprintf("·%d", ids[m.user])
+			}
+		}
+		if quote, ok := strings.CutPrefix(m.content, "[回复 "); ok {
+			name, rest, open := strings.Cut(quote, `: "`)
+			text, reply, closed := strings.Cut(rest, `"]`)
+			ref := prior[source{name, text}]
+			if open && closed && ref > 0 && !strings.HasSuffix(text, "...") && !strings.Contains(reply, `"]`) {
+				m.ref, m.reply = ref, strings.TrimSpace(reply)
+				batch[ref-1].referenced = true
+			}
+		}
+		key := source{m.name, m.content}
+		if _, exists := prior[key]; exists {
+			prior[key] = -1
+		} else {
+			prior[key] = i + 1
+		}
+	}
+}
+
+type materialLine struct {
+	first, last          int
+	minute, author, text string
+	ref                  int
+	short                string
+}
+
+func (line materialLine) render(start int) string {
+	prefix := fmt.Sprintf("%s #%d", line.minute, line.first)
+	if line.last > line.first {
+		prefix += fmt.Sprintf("–%d", line.last)
+	}
+	prefix += " " + line.author
+	if line.ref >= start && line.ref != 0 {
+		return fmt.Sprintf("%s ↪ #%d：%s", prefix, line.ref, line.short)
+	}
+	return prefix + "：" + line.text
+}
+
+func (m dayMessage) plain() bool {
+	return m.user != "" && !m.referenced && !strings.Contains(m.content, "[")
+}
+
+func repeatEnd(batch []dayMessage, start int) int {
+	first := batch[start]
+	end := start + 1
+	if first.referenced || first.user == "" || strings.Contains(first.content, "[回复") {
+		return end
+	}
+	for end < len(batch) {
+		m := batch[end]
+		if m.minute != first.minute || m.content != first.content || m.user == "" || m.referenced {
+			break
+		}
+		// 动作、媒体、角色和同号程序的发言不能混入群友复读。
+		if (m.user != first.user || m.author != first.author) && (!first.plain() || strings.HasPrefix(first.author, "【") || strings.HasPrefix(m.author, "【")) {
+			break
+		}
+		end++
+	}
+	return end
+}
+
+func materialLines(batch []dayMessage) []materialLine {
+	var lines []materialLine
+	for i := 0; i < len(batch); {
+		m := batch[i]
+		line := materialLine{
+			first: i + 1, minute: m.minute, author: m.author,
+			text: escapeMaterial.Replace(m.content), ref: m.ref, short: escapeMaterial.Replace(m.reply),
+		}
+		end := repeatEnd(batch, i)
+		if end > i+1 {
+			var authors []string
+			for j := i; j < end; {
+				next := j + 1
+				for next < end && batch[next].author == batch[j].author && batch[next].user == batch[j].user {
+					next++
+				}
+				author := batch[j].author
+				if next > j+1 {
+					author += fmt.Sprintf("×%d", next-j)
+				}
+				authors = append(authors, author)
+				j = next
+			}
+			line.author = strings.Join(authors, "、")
+			line.text += fmt.Sprintf("（共 %d 次）", end-i)
+		} else if m.plain() {
+			parts := []string{line.text}
+			for end < len(batch) {
+				next := batch[end]
+				if !next.plain() || next.minute != m.minute || next.user != m.user || next.name != m.name || repeatEnd(batch, end) > end+1 {
+					break
+				}
+				parts = append(parts, escapeMaterial.Replace(next.content))
+				end++
+			}
+			line.text = strings.Join(parts, " / ")
+		}
+		line.last = end
+		lines = append(lines, line)
+		i = end
+	}
+	return lines
+}
+
+func splitMessage(m dayMessage, number, limit int) ([]string, error) {
+	var parts []string
+	text := escapeMaterial.Replace(m.content)
+	for text != "" {
+		prefix := fmt.Sprintf("%s #%d %s（续段 %d）：", m.minute, number, m.author, len(parts)+1)
+		n := min(len(text), limit-len(prefix))
+		if n < len(text) && n > 0 {
+			for n > 0 && !utf8.RuneStart(text[n]) {
+				n--
+			}
+			if idx := strings.LastIndex(text[:n], "↵"); idx >= 0 {
+				n = idx + len("↵")
+			}
+		}
+		if n <= 0 {
+			return nil, fmt.Errorf("上下文不足以容纳消息 #%d 的作者和正文", number)
+		}
+		parts = append(parts, prefix+text[:n])
+		text = text[n:]
+	}
+	return parts, nil
+}
+
+// 每次换块后重新判断引用目标是否仍在本块。合并行过大时先恢复消息边界。
+func chunkMessages(lines []materialLine, batch []dayMessage, limit int) ([]string, error) {
+	// 同一分钟可能有大量连发，拆回单条后仍按容量装块，避免逐条调用模型。
+	var expanded []materialLine
+	for _, line := range lines {
+		if line.first == line.last || len(line.render(1)) <= limit {
+			expanded = append(expanded, line)
+			continue
+		}
+		for n := line.first; n <= line.last; n++ {
+			m := batch[n-1]
+			expanded = append(expanded, materialLine{first: n, last: n, minute: m.minute, author: m.author, text: escapeMaterial.Replace(m.content)})
+		}
+	}
+	lines = expanded
+	var chunks []string
+	for len(lines) > 0 {
+		var block []string
+		size, boundary := 0, 0
+		for i, line := range lines {
+			text := line.render(lines[0].first)
+			if size+len(text) > limit {
+				break
+			}
+			if i > 0 && lines[i-1].minute != line.minute {
+				boundary = i
+			}
+			block = append(block, text)
+			size += len(text) + 1
+		}
+		if len(block) > 0 {
+			if len(block) < len(lines) && boundary > 0 && lines[len(block)-1].minute == lines[len(block)].minute {
+				block = block[:boundary]
+			}
+			chunks = append(chunks, strings.Join(block, "\n"))
+			lines = lines[len(block):]
+			continue
+		}
+		n := lines[0].first
+		parts, err := splitMessage(batch[n-1], n, limit)
+		if err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, parts...)
+		lines = lines[1:]
+	}
+	return chunks, nil
+}
+
+func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, batch []dayMessage, finalLimit int) (string, error) {
+	fields := map[string]string{"day": day}
+	extract := prompts.Render(prompts.DailyExtract, fields)
+	merge := prompts.Render(prompts.DailyMerge, fields)
+	limit := t.Client.MaterialBytes(prompts.JsonSystemPrompt, extract)
+	mergeLimit := t.Client.MaterialBytes(prompts.JsonSystemPrompt, merge)
+	chunks, err := chunkMessages(lines, batch, limit)
+	if err != nil {
+		return "", err
+	}
+	log.Printf("daily_material chunks=%d", len(chunks))
+	fixed := extract
+	previousSize := 0
+	for round := 1; ; round++ {
+		var notes []string
+		for i, chunk := range chunks {
+			result, err := t.Client.Daily(l.Context, l.ID, prompts.JsonSystemPrompt, fixed+chunk)
+			if err != nil {
+				return "", fmt.Errorf("提取第 %d 轮第 %d 块: %w", round, i+1, err)
+			}
+			note := strings.TrimSpace(result.Get("notes").Str)
+			if note == "" {
+				return "", fmt.Errorf("第 %d 轮第 %d 块缺少证据", round, i+1)
+			}
+			notes = append(notes, note)
+		}
+		material := strings.Join(notes, "\n")
+		if len(material) <= finalLimit {
+			return material, nil
+		}
+		if round > 1 && len(material) >= previousSize {
+			return "", fmt.Errorf("群层证据归并未缩小")
+		}
+		previousSize = len(material)
+		fixed = merge
+		chunks = nil
+		var block strings.Builder
+		for _, note := range notes {
+			if len(note) > mergeLimit {
+				return "", fmt.Errorf("单块证据超过归并容量")
+			}
+			if block.Len() > 0 && block.Len()+1+len(note) > mergeLimit {
+				chunks = append(chunks, block.String())
+				block.Reset()
+			}
+			if block.Len() > 0 {
+				block.WriteByte('\n')
+			}
+			block.WriteString(note)
+		}
+		chunks = append(chunks, block.String())
+	}
+}
+
+func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.Time) error {
+	start := time.Now()
+	date := day.Format(time.DateOnly)
+	rows, err := t.DB.QueryContext(l.Context, `SELECT user_id,user_name,content,substr(time,12,5)
+		FROM nyabot_global_messages
+		WHERE session_id=? AND time>=? AND time<? ORDER BY time,id`,
+		l.ID, date, day.AddDate(0, 0, 1).Format(time.DateOnly))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var batch []dayMessage
+	for rows.Next() {
+		var m dayMessage
+		if err := rows.Scan(&m.user, &m.name, &m.content, &m.minute); err != nil {
+			return err
+		}
+		m.content = strings.TrimSpace(m.content)
+		if m.content != "" {
+			batch = append(batch, m)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	l.result = gjson.Result{}
+	if len(batch) == 0 {
+		return nil
+	}
+	prepareMessages(batch, role.Name)
+	lines := materialLines(batch)
+	rendered := make([]string, len(lines))
+	for i, line := range lines {
+		rendered[i] = line.render(1)
+	}
+	material := strings.Join(rendered, "\n")
+	chars := utf8.RuneCountInString(material)
+	defer func() {
+		log.Printf("daily_material day=%s messages=%d chars=%d elapsed_ms=%d", date, len(batch), chars, time.Since(start).Milliseconds())
+	}()
+	var joined string
+	if err := t.DB.QueryRow(`SELECT coalesce(substr(min(first_interaction_at),1,10),?) FROM nyabot_user_profiles WHERE session_id=?`, day.Format(time.DateOnly), l.ID).Scan(&joined); err != nil {
+		return err
+	}
+	first, err := time.ParseInLocation(time.DateOnly, joined, time.Local)
+	if err != nil {
+		return err
+	}
+	days := int(day.Sub(first).Hours() / 24)
+	groupText := l.text
+	if groupText == "" && days > 14 {
+		groupText = "(无。之前的档案没有留下来，熟不熟从今天的聊天和日记里判断)"
+	}
+	fields := map[string]string{
+		"name":          role.Name,
+		"life":          life,
+		"bottom_lines":  bullets(role.BottomLines),
+		"days_in_group": fmt.Sprint(days),
+		"group_text":    cmp.Or(groupText, "(无)"),
+		"journal_text":  cmp.Or(strings.Join(l.journal, "\n"), "(无)"),
+		"day":           date,
+	}
+	fixed := prompts.Render(prompts.PersonaGroup, fields)
+	limit := t.Client.MaterialBytes(prompts.JsonSystemPrompt, fixed)
+	if limit <= 0 {
+		return fmt.Errorf("群层固定提示词已超出上下文容量")
+	}
+	if len(material) > limit {
+		material, err = t.groupEvidence(l, date, lines, batch, limit)
+		if err != nil {
+			return err
+		}
+	} else {
+		log.Print("daily_material chunks=1 direct=true")
+	}
+	fields["material"] = material
+	prompt := prompts.Render(prompts.PersonaGroup, fields)
+	result, err := t.Client.Daily(l.Context, l.ID, prompts.JsonSystemPrompt, prompt)
+	if err != nil {
+		return fmt.Errorf("群层定稿: %w", err)
+	}
+	for _, key := range []string{"group_self", "observation", "changes"} {
+		if strings.TrimSpace(result.Get(key).Str) == "" {
+			return fmt.Errorf("群层定稿字段 %s 无效", key)
+		}
+	}
+	for _, key := range []string{"life_facts", "wishes"} {
+		list := result.Get(key)
+		if !list.IsArray() {
+			return fmt.Errorf("群层定稿字段 %s 无效", key)
+		}
+		for _, item := range list.Array() {
+			if item.Type != gjson.String {
+				return fmt.Errorf("群层定稿 %s 含非文本内容", key)
+			}
+		}
+	}
+	if utf8.RuneCountInString(result.Get("group_self").Str) > 600 || utf8.RuneCountInString(result.Get("observation").Str) > 100 {
+		return fmt.Errorf("群层定稿超过档案或观察长度上限")
+	}
+	l.result = result
+	l.text = result.Get("group_self").Str
+	l.journal = append(l.journal, day.Format("01-02 ")+result.Get("observation").Str)
+	l.journal = l.journal[max(0, len(l.journal)-14):]
+	return nil
+}
+
+func (s Status) RecentFeed() []string {
+	items := []string{}
+	for _, item := range s.Feed.Array() {
+		if item.Get("day").Str > time.Now().AddDate(0, 0, -3).Format(time.DateOnly) {
+			items = append(items, datedLine(item))
+		}
+	}
+	return items
+}
+
+type GrowthStats struct {
+	LifeUntil   *string  `json:"life_until"`
+	LifeFailed  bool     `json:"life_failed"`
+	DiaryFailed bool     `json:"diary_failed"`
+	Updated     []string `json:"groups_updated"`
+	Blocked     []string `json:"groups_blocked"`
+	Feed        int      `json:"feed"`
+}
+
+func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.Preset, stats *GrowthStats) error {
+	if t.Search.Key == "" {
+		return nil
+	}
+	status, err := Load(t.DB, preset)
+	if err != nil {
+		return err
+	}
+	var life string
+	err = t.DB.QueryRow(`SELECT text FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&life)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	now := time.Now()
+	day := now.Format(time.DateOnly)
+	feed := []any{}
+	var recent []string
+	for _, row := range status.Feed.Array() {
+		date := row.Get("day").Str
+		if date > now.AddDate(0, 0, -3).Format(time.DateOnly) && date != day {
+			feed = append(feed, row.Value())
+			recent = append(recent, datedLine(row))
+		}
+	}
+	args := map[string]string{"day": day, "name": role.Name, "life": cmp.Or(life, role.Seed), "plan": cmp.Or(status.Plan, "(无)"),
+		"city": cmp.Or(status.Current().Get("city").Str, "(不知道)"), "month": now.Format("2006年01月"),
+		"get_time_description": prompts.TimeInfo(time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, now.Location())),
+		"recent":               cmp.Or(strings.Join(recent, "\n"), "(无)"), "bottom_lines": bullets(role.BottomLines)}
+	queries, err := t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompts.Render(prompts.FeedQueries, args))
+	if err != nil {
+		return err
+	}
+	if !queries.Get("queries").IsArray() {
+		return fmt.Errorf("动态搜索词无效")
+	}
+	var lines []string
+	for i, q := range queries.Get("queries").Array() {
+		if i >= 5 {
+			break
+		}
+		query := strings.TrimSpace(q.Get("query").Str)
+		if query == "" {
+			continue
+		}
+		items, err := external.Search(ctx, t.HTTP, t.Search, query, q.Get("why").Str)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, items...)
+	}
+	if len(lines) == 0 {
+		return fmt.Errorf("动态搜索为空")
+	}
+	args["results"] = strings.Join(lines, "\n")
+	picked, err := t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompts.Render(prompts.FeedPick, args))
+	if err != nil {
+		return err
+	}
+	if !picked.Get("items").IsArray() {
+		return fmt.Errorf("动态选择无效")
+	}
+	before := len(feed)
+	for _, item := range picked.Get("items").Array() {
+		text := strings.TrimSpace(item.String())
+		if text == "" {
+			continue
+		}
+		feed = append(feed, map[string]string{"day": day, "text": prompts.Prefix(text, 150)})
+		if len(feed)-before == 6 {
+			break
+		}
+	}
+	data, err := json.Marshal(feed)
+	if err != nil {
+		return err
+	}
+	_, err = t.DB.ExecContext(ctx, `UPDATE nyabot_persona_status SET feed=? WHERE preset=?`, string(data), preset)
+	if err == nil {
+		stats.Feed = len(feed) - before
+	}
+	return err
+}
+
+func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, groups []Group, stats *GrowthStats) error {
+	stats.Updated = []string{}
+	stats.Blocked = []string{}
+	defer func() { slices.Sort(stats.Updated); slices.Sort(stats.Blocked) }()
+	now := time.Now()
+	yesterday := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, time.Local)
+	first := yesterday
+	var layers []layer
+	for _, g := range groups {
+		l := layer{Group: g, journal: []string{}}
+		var journal string
+		err := t.DB.QueryRowContext(g.Context, `SELECT text,journal,coalesce(digested_until,'') FROM nyabot_persona_group
+			WHERE session_id=? AND preset=?`, g.ID, preset).Scan(&l.text, &journal, &l.until)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if journal != "" {
+			if err := json.Unmarshal([]byte(journal), &l.journal); err != nil {
+				return err
+			}
+		}
+		if l.until == "" {
+			// 首次调用前持久化起点，跨天重启仍会补做失败的第一天。
+			baseline := yesterday.AddDate(0, 0, -1).Format(time.DateOnly)
+			err := t.DB.QueryRowContext(g.Context, `INSERT INTO nyabot_persona_group(session_id,preset,text,journal,digested_until)
+				VALUES(?,?,'','[]',?) ON CONFLICT(session_id,preset) DO UPDATE SET
+				digested_until=excluded.digested_until WHERE coalesce(digested_until,'')=''
+				RETURNING cast(digested_until AS text)`, g.ID, preset, baseline).Scan(&l.until)
+			if err != nil {
+				return err
+			}
+		}
+		d, err := time.ParseInLocation(time.DateOnly, l.until, time.Local)
+		if err != nil {
+			return err
+		}
+		if next := d.AddDate(0, 0, 1); next.Before(first) {
+			first = next
+		}
+		layers = append(layers, l)
+	}
+	var life, last, pending string
+	err := t.DB.QueryRow(`SELECT text,coalesce(last_digest,''),pending_facts FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&life, &last, &pending)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	var facts []string
+	if last != "" {
+		stats.LifeUntil = new(last)
+	}
+	if pending != "" {
+		if err := json.Unmarshal([]byte(pending), &facts); err != nil {
+			return err
+		}
+	}
+	for day := first; !day.After(yesterday); day = day.AddDate(0, 0, 1) {
+		date := day.Format(time.DateOnly)
+		var dayFacts, wishes, styles []string
+		var changed []*layer
+		for i := range layers {
+			l := &layers[i]
+			if l.until >= date {
+				continue
+			}
+			if err := t.groupDay(l, role, cmp.Or(life, role.Seed), day); err != nil {
+				stats.Blocked = append(stats.Blocked, l.ID)
+				return err
+			}
+			changed = append(changed, l)
+			for i, f := range l.result.Get("life_facts").Array() {
+				if i < 6 && f.Str != "" {
+					dayFacts = append(dayFacts, f.Str)
+				}
+			}
+			for i, w := range l.result.Get("wishes").Array() {
+				if i < 2 && w.Str != "" {
+					wishes = append(wishes, w.Str)
+				}
+			}
+		}
+		for _, l := range layers {
+			if _, tail, ok := strings.Cut(l.text, "【在这个群的样子】"); ok {
+				style, _, _ := strings.Cut(tail, "【")
+				styles = append(styles, fmt.Sprintf("[群%d]\n%s", len(styles)+1, strings.TrimSpace("【在这个群的样子】"+style)))
+			}
+		}
+		if len(changed) == 0 {
+			continue
+		}
+		facts = append(facts, dayFacts...)
+		status, err := Load(t.DB, preset)
+		if err != nil {
+			return err
+		}
+		_, previous := status.Lines()
+		var segments, cities, weather, lifeDiary, feed []string
+		places := map[string]gjson.Result{}
+		timeline := status.Timeline.Array()
+		var prev gjson.Result
+		for i, seg := range timeline {
+			if !strings.HasPrefix(seg.Get("start").Str, date) {
+				continue
+			}
+			end := status.Until
+			if i+1 < len(timeline) {
+				end = moment(timeline[i+1].Get("start").Str)
+			}
+			segments = append(segments, segmentLine(seg, end, prev))
+			prev = seg
+			city := seg.Get("city").Str
+			if _, ok := places[city]; !ok {
+				cities = append(cities, city)
+			}
+			places[city] = seg
+		}
+		for _, entry := range status.Diary.Array() {
+			if d := entry.Get("day").Str; last < d && d <= date {
+				lifeDiary = append(lifeDiary, datedLine(entry))
+			}
+		}
+		for _, entry := range status.Feed.Array() {
+			feed = append(feed, datedLine(entry))
+		}
+		args := map[string]string{"name": role.Name, "day": date, "life": cmp.Or(life, role.Seed), "seed": role.Seed,
+			"profile": bullets(role.Profile), "bottom_lines": bullets(role.BottomLines),
+			"as_of": role.AsOf, "previous": cmp.Or(strings.Join(previous[max(0, len(previous)-7):], "\n"), "(无)"), "next_days": prompts.NextDays(day), "timeline": strings.Join(segments, "\n"),
+			"life_facts": cmp.Or(bullets(dayFacts), "(无)"), "wishes": cmp.Or(bullets(wishes), "(无)"), "plan": cmp.Or(status.Plan, "(无)"),
+			"facts": cmp.Or(bullets(facts), "(无)"), "styles": cmp.Or(strings.Join(styles, "\n\n"), "(无)"), "weather": "(不知道)"}
+		var diary, growth gjson.Result
+		var diaryText, plan string
+		if status.DiaryUntil < date && len(segments) > 0 {
+			stats.DiaryFailed = true
+			for _, city := range cities {
+				if line := external.WeatherOn(ctx, t.HTTP, places[city], date); line != "" {
+					weather = append(weather, line)
+				}
+			}
+			args["weather"] = cmp.Or(strings.Join(weather, "\n"), "(不知道)")
+			diary, err = t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompts.Render(prompts.Diary, args))
+			if err != nil {
+				return err
+			}
+			diaryText = strings.TrimSpace(diary.Get("diary").Str)
+			plan = strings.TrimSpace(diary.Get("plan").Str)
+			if diaryText == "" || diary.Get("plan").Type != gjson.String {
+				return fmt.Errorf("日记输出无效")
+			}
+			stats.DiaryFailed = false
+			lifeDiary = append(lifeDiary, day.Format("01-02")+" "+diaryText)
+		}
+		if last < date && (len(facts) > 0 || last <= day.AddDate(0, 0, -7).Format(time.DateOnly)) {
+			stats.LifeFailed = true
+			start, err := time.Parse("2006-01", role.AsOf)
+			if err != nil {
+				return err
+			}
+			args["months_since"] = fmt.Sprint((day.Year()-start.Year())*12 + int(day.Month()-start.Month()))
+			args["life"] = cmp.Or(life, "(无，这是第一次整理，从出发点写起)")
+			args["feed"] = cmp.Or(strings.Join(feed, "\n"), "(无)")
+			args["diary"] = cmp.Or(strings.Join(lifeDiary, "\n"), "(无)")
+			growth, err = t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompts.Render(prompts.PersonaLife, args))
+			if err != nil {
+				return err
+			}
+			if growth.Get("life").Str == "" {
+				return fmt.Errorf("人生线输出无效")
+			}
+			stats.LifeFailed = false
+			life = strings.TrimSpace(growth.Get("life").Str)
+			last = date
+			facts = nil
+		}
+		// 同一天的群层和共享结果一起提交，避免日记失败后丢失当天素材。
+		err = storage.Write(t.DB, func(tx *sql.Tx) error {
+			for _, l := range changed {
+				if err := l.Context.Err(); err != nil {
+					return err
+				}
+				journal, err := json.Marshal(l.journal)
+				if err != nil {
+					return err
+				}
+				updated, err := tx.ExecContext(l.Context, `UPDATE nyabot_persona_group
+					SET text=?,journal=?,digested_until=?
+					WHERE session_id=? AND preset=? AND digested_until=?`,
+					l.text, string(journal), date, l.ID, preset, l.until)
+				if err != nil {
+					return err
+				}
+				count, err := updated.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if count != 1 {
+					return fmt.Errorf("群层水位已变化，放弃过期结果")
+				}
+				if l.result.Exists() {
+					_, err = tx.Exec(`INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('group',?,?,?,?)`,
+						l.ID+":"+preset, date, l.text, l.result.Get("changes").Str)
+					if err != nil {
+						return err
+					}
+				}
+				l.until = date
+			}
+			if diary.Exists() {
+				entries := status.Diary.Array()
+				list := []any{}
+				for _, entry := range entries[max(0, len(entries)-13):] {
+					list = append(list, entry.Value())
+				}
+				list = append(list, map[string]string{"day": date, "text": diaryText})
+				encoded, err := json.Marshal(list)
+				if err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE nyabot_persona_status SET diary=?,plan=?,diary_until=? WHERE preset=?`,
+					string(encoded), plan, date, preset); err != nil {
+					return err
+				}
+			}
+			if growth.Exists() {
+				if _, err := tx.Exec(`INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('life',?,?,?,?)`,
+					preset, date, life, strings.TrimSpace(growth.Get("changes").Str)); err != nil {
+					return err
+				}
+			}
+			pending, err := json.Marshal(append([]string{}, facts...))
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(`INSERT INTO nyabot_persona_life(preset,text,last_digest,pending_facts) VALUES(?,?,nullif(?,''),?)
+				ON CONFLICT(preset) DO UPDATE SET text=excluded.text,last_digest=excluded.last_digest,pending_facts=excluded.pending_facts`,
+				preset, life, last, string(pending))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if last != "" {
+			stats.LifeUntil = new(last)
+		}
+		for _, l := range changed {
+			if l.result.Exists() && !slices.Contains(stats.Updated, l.ID) {
+				stats.Updated = append(stats.Updated, l.ID)
+			}
+		}
+	}
+	return nil
+}

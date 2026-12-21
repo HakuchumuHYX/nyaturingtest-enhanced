@@ -1,0 +1,370 @@
+package memory
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+
+	"hakubot-autochat/plugins/nyaturingtest/config"
+	"hakubot-autochat/plugins/nyaturingtest/external"
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+)
+
+const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
+
+type Index struct {
+	DB     *sql.DB
+	HTTP   *http.Client
+	Config *config.Settings
+	Group  string
+	mu     sync.Mutex
+	rows   []record
+}
+
+type record struct {
+	id, content, subject, name, speaker, category, date string
+	participants                                        []string
+	confidence, importance                              float64
+	correction                                          bool
+	vector                                              []float32
+}
+
+type match struct {
+	row   *record
+	score float64
+}
+
+func rank(a, b match) int { return cmp.Compare(b.score, a.score) }
+
+func (index *Index) load() error {
+	rows, err := index.DB.Query(`SELECT id,content,subject_user_id,subject_user_name,speaker_user_id,
+		category,date,participant_ids,confidence,importance,is_correction,embedding_model,embedding
+		FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL`, index.Group)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	items := []record{}
+	for rows.Next() {
+		var r record
+		var ids, model string
+		var data []byte
+		err := rows.Scan(&r.id, &r.content, &r.subject, &r.name, &r.speaker, &r.category, &r.date, &ids,
+			&r.confidence, &r.importance, &r.correction, &model, &data)
+		if err != nil {
+			return err
+		}
+		if model != index.Config.Embedding.Model {
+			return fmt.Errorf("群 %s 向量模型不匹配", index.Group)
+		}
+		if len(data) == 0 || len(data)%4 != 0 {
+			return fmt.Errorf("无效向量长度 %d", len(data))
+		}
+		r.participants = strings.Fields(ids)
+		r.vector = make([]float32, len(data)/4)
+		for i := range r.vector {
+			r.vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+		}
+		items = append(items, r)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	index.rows = items
+	return nil
+}
+
+func Embed(ctx context.Context, httpClient *http.Client, e config.Endpoint, texts []string, prefix string) ([][]float32, error) {
+	input := make([]string, len(texts))
+	for i, text := range texts {
+		input[i] = prefix + strings.ReplaceAll(text, "\n", " ")
+	}
+	e.URL = strings.TrimRight(e.URL, "/") + "/embeddings"
+	resp, err := external.Post(ctx, httpClient, e, map[string]any{"input": input, "model": e.Model, "encoding_format": "float"})
+	if err != nil {
+		return nil, err
+	}
+	data := resp.Get("data").Array()
+	if len(data) != len(input) {
+		return nil, fmt.Errorf("向量数量不符 %d/%d", len(data), len(input))
+	}
+	out := make([][]float32, len(data))
+	for i, item := range data {
+		var norm float64
+		for _, n := range item.Get("embedding").Array() {
+			norm += n.Float() * n.Float()
+			out[i] = append(out[i], float32(n.Float()))
+		}
+		if norm == 0 {
+			return nil, fmt.Errorf("空向量")
+		}
+		for j := range out[i] {
+			out[i][j] /= float32(math.Sqrt(norm))
+		}
+	}
+	return out, nil
+}
+
+func candidatesFor(rows []record, vectors [][]float32, users map[string]bool) ([]match, error) {
+	best := map[string]match{}
+	for _, query := range vectors {
+		matches := []match{}
+		for i := range rows {
+			r := &rows[i]
+			if !(len(r.participants) == 0 && users[""]) && !slices.ContainsFunc(r.participants, func(id string) bool { return users[id] }) {
+				continue
+			}
+			if len(query) != len(r.vector) {
+				return nil, fmt.Errorf("查询与记忆向量维度不符")
+			}
+			var score float32
+			for j, x := range query {
+				score += x * r.vector[j]
+			}
+			matches = append(matches, match{r, float64(score)})
+		}
+		slices.SortStableFunc(matches, rank)
+		for _, m := range matches[:min(40, len(matches))] {
+			m.score = max(0, min(1, m.score))
+			if old, ok := best[m.row.content]; !ok || m.score > old.score {
+				best[m.row.content] = m
+			}
+		}
+	}
+	out := make([]match, 0, len(best))
+	for _, m := range best {
+		out = append(out, m)
+	}
+	slices.SortFunc(out, func(a, b match) int { return cmp.Or(rank(a, b), strings.Compare(a.row.id, b.row.id)) })
+	return out[:min(64, len(out))], nil
+}
+
+type Rank struct {
+	Index int
+	Score float64
+}
+
+func Rerank(ctx context.Context, client *http.Client, endpoint config.Endpoint, query string, docs []string, task string, cutoff float64) ([]Rank, error) {
+	body := map[string]any{"query": query, "documents": docs, "model": endpoint.Model, "top_n": len(docs), "return_documents": false}
+	if task != "" {
+		body["instruction"] = task
+	}
+	resp, err := external.Post(ctx, client, endpoint, body)
+	if err != nil {
+		return nil, err
+	}
+	rows := resp.Get("results")
+	if !rows.IsArray() {
+		return nil, fmt.Errorf("重排结果缺少 results 数组")
+	}
+	result := []Rank{}
+	for _, row := range rows.Array() {
+		id, score := row.Get("index"), row.Get("relevance_score")
+		if id.Type != gjson.Number || id.Float() != float64(id.Int()) || id.Int() < 0 || id.Int() >= int64(len(docs)) || score.Type != gjson.Number {
+			return nil, fmt.Errorf("无效重排结果")
+		}
+		if score.Float() >= cutoff {
+			result = append(result, Rank{int(id.Int()), score.Float()})
+		}
+	}
+	return result, nil
+}
+
+func (index *Index) rerank(ctx context.Context, items []match, queries []string, summary string) []match {
+	docs := make([]string, len(items))
+	for i, m := range items {
+		docs[i] = m.row.content
+	}
+	all := slices.Clone(queries)
+	if summary != "" {
+		all = append(all, summary)
+	}
+	done := make(chan []Rank, len(all))
+	for i, q := range all {
+		go func() {
+			e := index.Config.Rerank
+			cutoff := e.Threshold
+			if i == len(queries) {
+				cutoff = e.SummaryThreshold
+			}
+			result, err := Rerank(ctx, index.HTTP, e.Endpoint, q, docs, instruction, cutoff)
+			if err != nil {
+				log.Printf("重排请求失败: %v", err)
+			}
+			done <- result
+		}()
+	}
+	ok := false
+	best := map[int]float64{}
+	for range all {
+		result := <-done
+		ok = ok || result != nil
+		for _, r := range result {
+			best[r.Index] = max(best[r.Index], r.Score)
+		}
+	}
+	if !ok {
+		return items[:min(40, len(items))]
+	}
+	chosen := []match{}
+	for i, item := range items {
+		if score, found := best[i]; found {
+			chosen = append(chosen, match{item.row, score})
+		}
+	}
+	slices.SortStableFunc(chosen, rank)
+	return chosen[:min(40, len(chosen))]
+}
+
+func Queries(unread []messages.Message) []string {
+	var queries []string
+	for i := len(unread) - 1; i >= 0 && len(queries) < 3; i-- {
+		m := unread[i]
+		text := strings.TrimSpace(m.Content)
+		if m.Substantive && text != "" && !slices.Contains(queries, text) {
+			queries = append(queries, text)
+		}
+	}
+	return queries
+}
+
+func (index *Index) Search(ctx context.Context, unread []messages.Message, summary string) ([]string, map[string]string, error) {
+	queries := Queries(unread)
+	summary = strings.TrimSpace(summary)
+	active, users := map[string]bool{}, map[string]bool{}
+	for i := len(unread) - 1; i >= 0; i-- {
+		m := unread[i]
+		if m.User == messages.GroupBot {
+			continue
+		}
+		active[m.User] = true
+		users[m.User] = true
+		for id := range m.Mentions {
+			users[id] = true
+		}
+	}
+	if len(queries) == 0 || len(users) == 0 {
+		return []string{}, nil, nil
+	}
+	items, err := index.retrieve(ctx, queries, nil, summary, active, users)
+	if err != nil {
+		return nil, nil, err
+	}
+	lines, refs := formatLines(items)
+	return lines, refs, nil
+}
+
+func (index *Index) About(ctx context.Context, user, name string) (string, string, error) {
+	queries := []string{"关于" + name + "的记忆"}
+	extra := []string{"我对" + name + "的看法", name + "做过的事", name + "的性格特点"}
+	items, err := index.retrieve(ctx, queries, extra, "", map[string]bool{user: true}, map[string]bool{user: true, "": true})
+	if err != nil {
+		return "", "", err
+	}
+	var personal, shared []string
+	remaining := 1500
+	for _, m := range items {
+		text := []rune(m.row.content)
+		text = text[:min(500, len(text), remaining)]
+		if slices.Contains(m.row.participants, user) {
+			personal = append(personal, "- "+string(text))
+		} else {
+			shared = append(shared, "- "+string(text))
+		}
+		remaining -= len(text)
+		if remaining == 0 {
+			break
+		}
+	}
+	return strings.Join(personal, "\n"), strings.Join(shared, "\n"), nil
+}
+
+func (index *Index) retrieve(ctx context.Context, queries, extra []string, summary string, active, users map[string]bool) ([]match, error) {
+	index.mu.Lock()
+	if index.rows == nil {
+		if err := index.load(); err != nil {
+			index.mu.Unlock()
+			return nil, err
+		}
+	}
+	rows := index.rows
+	index.mu.Unlock()
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	all := slices.Concat(queries, extra)
+	if summary != "" && !slices.Contains(all, summary) {
+		all = append(all, summary)
+	}
+	vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, all, "Instruct: "+instruction+"\nQuery: ")
+	if err != nil {
+		return nil, err
+	}
+	items, err := candidatesFor(rows, vectors, users)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	items = index.rerank(ctx, items, queries, summary)
+	for i, item := range items {
+		r := item.row
+		day, err := time.ParseInLocation("20060102", r.date, time.Local)
+		if err != nil {
+			return nil, err
+		}
+		decay, weight := .003, 1.0
+		switch r.category {
+		case "episode", "event":
+			decay = .02
+		case "preference", "profile", "impression":
+			weight = 1.05
+		}
+		switch {
+		case active[r.subject]:
+			weight *= 1.10
+		case utf8.RuneCountInString(r.name) >= 2 && strings.Contains(strings.Join(all, "\n"), r.name):
+			weight *= 1.08
+		case active[r.speaker]:
+			weight *= 1.04
+		case r.subject != "":
+			weight *= .5
+		}
+		days := math.Floor(max(0, time.Since(day).Hours()/24))
+		items[i].score *= math.Exp(-days*decay) * weight * (.7 + .3*r.confidence) * (1 + .15*r.importance)
+	}
+	slices.SortStableFunc(items, rank)
+	return items[:min(20, len(items))], nil
+}
+
+func formatLines(items []match) ([]string, map[string]string) {
+	lines, refs := []string{}, map[string]string{}
+	remaining := 1500
+	for i, item := range items[:min(20, len(items))] {
+		if remaining <= 0 {
+			break
+		}
+		r := item.row
+		ref := fmt.Sprintf("m%d", i+1)
+		tag := ""
+		if r.correction {
+			tag = "更正|"
+		}
+		line := []rune(fmt.Sprintf("【%s%s|主体:%s|d:%s】%s", tag, ref, cmp.Or(r.name, "无"), r.date, r.content))
+		text := strings.TrimSpace(string(line[:min(remaining, 500, len(line))]))
+		lines = append(lines, text)
+		refs[ref] = r.id
+		remaining -= utf8.RuneCountInString(text)
+	}
+	return lines, refs
+}

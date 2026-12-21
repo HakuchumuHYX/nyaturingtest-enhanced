@@ -1,0 +1,104 @@
+package storage
+
+import (
+	"archive/zip"
+	"database/sql"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"hakubot-autochat/plugins/nyaturingtest/config"
+)
+
+var backupLock sync.Mutex
+
+func Backup(db *sql.DB, dir string) error {
+	backupLock.Lock()
+	defer backupLock.Unlock()
+	if err := os.MkdirAll(config.BackupDir, 0700); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(config.BackupDir, ".snapshot-")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := os.RemoveAll(stage); err != nil {
+			log.Print(err)
+		}
+	}()
+	snapshot := filepath.Join(stage, "nyabot.sqlite")
+	if _, err = db.Exec(`VACUUM INTO ?`, snapshot); err != nil {
+		return err
+	}
+	archive := filepath.Join(stage, "backup.zip")
+	out, err := os.OpenFile(archive, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	writer := zip.NewWriter(out)
+	err = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() || !entry.Type().IsRegular() {
+			return nil
+		}
+		name, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		if name == "nyabot.sqlite" {
+			path = snapshot
+		}
+		if strings.HasPrefix(name, "nyabot.sqlite-") {
+			return nil
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".ttf", ".otf", ".ttc":
+			return nil
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		dst, err := writer.Create(filepath.ToSlash(name))
+		if err == nil {
+			_, err = io.Copy(dst, file)
+		}
+		return errors.Join(err, file.Close())
+	})
+	if err = errors.Join(err, writer.Close(), out.Close()); err != nil {
+		return err
+	}
+	now := time.Now()
+	dest := filepath.Join(config.BackupDir, now.Format("nyabot_backup_20060102_150405.zip"))
+	if err = os.Rename(archive, dest); err != nil {
+		return err
+	}
+	old, err := filepath.Glob(filepath.Join(config.BackupDir, "nyabot_backup_*.zip"))
+	if err != nil {
+		log.Print(err)
+	}
+	for _, name := range old {
+		if name != dest {
+			if err := os.Remove(name); err != nil {
+				log.Print(err)
+			}
+		}
+	}
+	// 清理失败不影响已完成的备份和随后执行的重置。
+	if _, err = db.Exec(`DELETE FROM nyabot_global_messages WHERE time<?`, Stamp(now.AddDate(0, 0, -180))); err != nil {
+		log.Print(err)
+	}
+	if _, err = db.Exec(`DELETE FROM nyabot_token_usage WHERE timestamp<?`, Stamp(now.AddDate(0, 0, -90))); err != nil {
+		log.Print(err)
+	}
+	return nil
+}

@@ -1,0 +1,61 @@
+{
+    "chat": {
+        "api_key": "YOUR_DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-v4-flash",
+        "reasoning_effort": "low",
+        "max_tokens": 4096,
+        "timeout": 180
+    },
+    "feedback": {
+        "api_key": "YOUR_DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-v4-flash",
+        "reasoning_effort": "",
+        "max_tokens": 2048,
+        "timeout": 60
+    },
+    "background": {
+        "context_tokens": 1000000,
+        "api_key": "YOUR_DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com",
+        "model": "deepseek-v4-flash",
+        "reasoning_effort": "",
+        "max_tokens": 2048,
+        "timeout": 60
+    },
+    "embedding": {
+        "api_key": "YOUR_EMBEDDING_API_KEY",
+        "model": "Qwen/Qwen3-Embedding-0.6B",
+        "base_url": "https://api.siliconflow.cn/v1",
+        "timeout": 30
+    },
+    "rerank": {
+        "api_key": "YOUR_RERANK_API_KEY",
+        "model": "Qwen/Qwen3-Reranker-4B",
+        "base_url": "https://api.siliconflow.cn/v1/rerank",
+        "timeout": 30,
+        "threshold": 0.1,
+        "summary_threshold": 0.8
+    },
+    "web_search": {
+        "api_key": "YOUR_DEEPSEEK_API_KEY",
+        "base_url": "https://api.deepseek.com/v1/tools",
+        "timeout": 5
+    },
+    "image": {
+        "provider": "openai",
+        "api_key": "YOUR_IMAGE_API_KEY",
+        "base_url": "https://api.openai.com/v1",
+        "model": "",
+        "quality": "medium",
+        "size": "",
+        "aspect_ratio": "",
+        "extra_body": {},
+        "timeout": 130
+    },
+    "playwright_browsers_path": "",
+    "webconsole_db": "",
+    "console_token": "",
+    "console_listen": "127.0.0.1:12452"
+}

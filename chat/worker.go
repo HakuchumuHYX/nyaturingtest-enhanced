@@ -1,0 +1,586 @@
+package chat
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/tidwall/gjson"
+
+	"hakubot-autochat/plugins/nyaturingtest/external"
+	"hakubot-autochat/plugins/nyaturingtest/images"
+	"hakubot-autochat/plugins/nyaturingtest/llm"
+	"hakubot-autochat/plugins/nyaturingtest/memory"
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/persona"
+	"hakubot-autochat/plugins/nyaturingtest/prompts"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+var messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
+
+func (s *Session) decide(unread []messages.Message, now time.Time, state storage.State) (string, float64, time.Duration) {
+	count := 0
+	conversation, poke := false, false
+	for _, m := range unread {
+		if m.Name == s.Role.Name {
+			continue
+		}
+		count++
+		if m.Addresses(s.Role.Name, s.Role.Aliases) {
+			return "relevant", .3, 0
+		}
+		conversation = conversation || s.partners[m.User]
+		poke = poke || m.Poke && m.ToMe
+	}
+	if count == 0 {
+		return "", 0, 0
+	}
+	if conversation && now.Sub(state.Spoke) < 180*time.Second {
+		return "conversation", .45, 0
+	}
+	if poke {
+		return "poke", .45, 0
+	}
+	remaining := 180*time.Second - now.Sub(s.lastLook)
+	if count >= 8 || remaining <= 0 {
+		return "rhythm", .5, 0
+	}
+	return "", 0, remaining
+}
+
+func share(history []messages.Message, name string, now time.Time) float64 {
+	turns, others := 0, 0
+	own := false
+	for i := len(history) - 1; i >= max(0, len(history)-20); i-- {
+		m := history[i]
+		if m.Action() {
+			continue
+		}
+		if m.Name != name {
+			others++
+			own = false
+			continue
+		}
+		if !own && now.Sub(m.Time) <= 15*time.Minute {
+			turns++
+		}
+		own = true
+	}
+	return float64(turns) / float64(max(1, turns+others))
+}
+
+func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool) (gjson.Result, memory.Threads, map[string]string, error) {
+	threads, err := memory.OpenThreads(s.DB, s.ID, unread, false)
+	if err != nil {
+		return gjson.Result{}, memory.Threads{}, nil, err
+	}
+	fields["threads"] = threads.Items
+	lines, refs, err := s.index.Search(s.ctx, unread, state.Summary)
+	if err != nil {
+		log.Print(err)
+	} else {
+		fields["search_result"] = lines
+	}
+	fields["is_relevant"] = relevant
+	args := map[string]string{}
+	args["react"] = s.facesPrompt(self)
+	if s.Settings.Search.Key != "" {
+		args["web_query_requirement"] = prompts.WebQueryRequirement
+	}
+	prompt, err := prompts.Dynamic(prompts.Feedback, prompts.FeedbackFields, fields, args)
+	if err != nil {
+		return gjson.Result{}, memory.Threads{}, nil, err
+	}
+	feedback, err := s.Feedback.Generate(s.ctx, s.ID, prompts.FeedbackSystemPrompt, prompt)
+	return feedback, threads, refs, err
+}
+
+// 同一轮固定消息顺序，只刷新异步修改过的内容，不把新收到的消息带入本轮。
+func (s *Session) refreshMessages(previous, unread []messages.Message, focus int) []llm.Image {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := make(map[string]*messages.Message, len(s.history))
+	for i := range s.history {
+		current[s.history[i].ID] = &s.history[i]
+	}
+	for _, batch := range [][]messages.Message{previous, unread} {
+		for i, m := range batch {
+			if content, ok := s.recalled[m.ID]; ok {
+				batch[i].Recall(content)
+			} else if latest := current[m.ID]; m.ID != "" && latest != nil {
+				batch[i] = *latest
+			}
+		}
+	}
+	if focus < 0 {
+		return nil
+	}
+	return slices.Clone(s.originals[unread[focus].ID])
+}
+
+func (s *Session) chatMessages(fields map[string]any, previous, unread []messages.Message, focus int) []llm.Image {
+	inputs := s.refreshMessages(previous, unread, focus)
+	fields["recent_msgs"] = recentMessages(previous)
+	type chatMessage struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Content string `json:"content"`
+	}
+	items := make([]chatMessage, len(unread))
+	for i, m := range unread {
+		id := m.ID
+		if m.Action() {
+			id = ""
+		}
+		items[i] = chatMessage{id, m.Name, m.Content}
+	}
+	fields["new_msgs"] = items
+	if focus < 0 {
+		return nil
+	}
+	fields["focus"] = items[focus]
+	return inputs
+}
+
+func (s *Session) process(history, incoming []messages.Message, self int64) time.Duration {
+	state := s.Snapshot()
+	now := time.Now()
+	start := len(history)
+	chars := 0
+	for start > 0 && len(history)-start < 60 {
+		m := history[start-1]
+		chars += utf8.RuneCountInString(m.Content)
+		if !m.Time.After(state.Read) || chars > 6000 && start < len(history) {
+			break
+		}
+		start--
+	}
+	unread := history[start:]
+	if len(unread) == 0 {
+		return 0
+	}
+	status, err := persona.Load(s.DB, state.Preset)
+	if err != nil {
+		log.Print(err)
+		return 0
+	}
+	current := status.Current()
+	if current.Get("mode").Str == "away" {
+		var calls []string
+		for _, m := range incoming {
+			if m.Name != s.Role.Name && (m.Addresses(s.Role.Name, s.Role.Aliases) || m.Poke && m.ToMe) {
+				calls = append(calls, m.Time.Format("15:04 ")+m.Name+"："+prompts.Limit(m.Content, 100))
+			}
+		}
+		if len(calls) > 0 {
+			s.Timeline.NoteCalls(state, s.Role, calls)
+		}
+		return 0
+	}
+	glancing := current.Get("source").Str == "called"
+	after := state.Climbed
+	if glancing {
+		after = state.Read
+	}
+	var skipped []messages.Message
+	if !after.IsZero() && (after.Before(state.Read) || start > 0 && history[start-1].Time.After(state.Read)) {
+		skipped, err = storage.Between(s.DB, s.ID, after, unread[0].Time)
+		if err != nil {
+			log.Print(err)
+			return 0
+		}
+	}
+	var calls []messages.Message
+	for _, m := range skipped {
+		if m.ToMe && m.Time.After(state.Read) {
+			calls = append(calls, m)
+		}
+	}
+	unread = slices.Concat(calls[max(0, len(calls)-5):], unread)
+	trigger, threshold, wait := s.decide(unread, now, state)
+	if trigger == "" {
+		return wait
+	}
+	s.mu.Lock()
+	previousLook := s.lastLook
+	if state.Read.After(previousLook) {
+		previousLook = state.Read
+	}
+	s.lastLook = now
+	s.mu.Unlock()
+	var missed []string
+	if len(skipped) > 0 {
+		missed, err = s.missedEpisodes(after)
+		if err != nil {
+			log.Print(err)
+			return 0
+		}
+	}
+	if !glancing && len(skipped) > 0 {
+		if err := s.climb(self, skipped, previousLook); err != nil {
+			log.Print(err)
+			return 0
+		}
+		state = s.Snapshot()
+	}
+	if len(skipped) > 0 {
+		s.refreshMessages(history[:start], unread, -1)
+	}
+	fields := s.inputs(state, history[:start], unread, now)
+	if len(skipped) > 0 {
+		line := fmt.Sprintf("这段一共 %d 条，你都翻过了", len(skipped))
+		if glancing {
+			line = fmt.Sprintf("中间还有 %d 条没细看", len(skipped))
+		}
+		fields["missed"] = append(missed, line)
+	}
+	fields["today"], _ = status.Lines()
+	fields["plan"] = status.Plan
+	fields["now"] = status.DescribeNow(previousLook)
+	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant")
+	if err != nil {
+		log.Print(err)
+		if threads.Items == nil || s.ctx.Err() != nil {
+			return 0
+		}
+	}
+	s.refreshMessages(nil, unread, -1)
+	valid, err := s.apply(unread, feedback, false, glancing)
+	if err != nil {
+		log.Print(err)
+		return 0
+	}
+	speak := trigger == "relevant"
+	var willing any
+	focus := -1
+	if valid {
+		s.actions(self, unread, feedback)
+		if feedback.Get("corrections.#").Int() > 0 {
+			sources := slices.Clone(unread)
+			s.spawn(func() {
+				if err := s.index.Correct(s.ctx, feedback, sources, s.Role.Name, refs); err != nil {
+					log.Printf("记忆更正失败: %v", err)
+				}
+			})
+		}
+		score := llm.Score(feedback.Get("willing"), 0)
+		willing = score
+		speak = score >= threshold
+		focus = messageIndex(feedback.Get("focus"), unread)
+		if focus >= 0 && unread[focus].Name == s.Role.Name {
+			focus = -1
+		}
+		if trigger == "rhythm" && share(history, s.Role.Name, now) >= .1 {
+			speak = false
+		}
+	} else {
+		feedback = gjson.Result{}
+	}
+	s.mu.Lock()
+	muted := time.Now().Before(s.mutedUntil)
+	speak = speak && !muted
+	s.mu.Unlock()
+	s.Store.Record(`INSERT INTO autochat_looks(created_at_ms,group_id,trigger,unread,willing,threshold,self_share,
+		muted,speak,focus,react,poke) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, now.UnixMilli(), s.ID, trigger, len(unread),
+		willing, threshold, share(history, s.Role.Name, now), muted, speak,
+		feedback.Get("focus").Value(), feedback.Get("react.emoji").Str, feedback.Get("poke").String())
+	log.Printf("speak_decision group=%s trigger=%s speak=%v", s.ID, trigger, speak)
+	if !speak {
+		return 0
+	}
+	state = s.Snapshot()
+	fields["diary"] = status.ChatDiary(threads.Since)
+	fields["summary"] = prompts.Limit(state.Summary, 1200)
+	fields["mood"] = Mood(state, false)
+	fields["weather"] = external.Weather(s.ctx, s.HTTP, current)
+	queries := memory.Queries(unread)
+	if summary := strings.TrimSpace(state.Summary); summary != "" {
+		queries = append(queries, summary)
+	}
+	// 关系用沉淀后的好感度，上次见面天数保留看群开始时的值。
+	previousDays := map[string]*int{}
+	for _, p := range fields["related_profiles"].([]profile) {
+		previousDays[p.User] = p.Days
+	}
+	profiles := s.profiles(unread, time.Now())
+	for i := range profiles {
+		p := &profiles[i]
+		p.Days = previousDays[p.User]
+		p.Relation = prompts.RelationForModel[relation(*p.Affinity)]
+		p.User, p.Affinity = "", nil
+	}
+	fields["related_profiles"] = profiles
+	if feedback.Get("need_history").Bool() {
+		older, err := storage.History(s.DB, s.ID, history[max(0, start-20)].Time, 20)
+		if err != nil {
+			log.Print(err)
+			return 0
+		}
+		var lines []string
+		for _, m := range older {
+			lines = append(lines, fmt.Sprintf("[%s] %s: %s", m.Time.Format("15:04"), m.Name, m.Content))
+		}
+		if len(lines) > 0 {
+			fields["recalled_history"] = prompts.Limit(strings.Join(lines, "\n"), 1200)
+		}
+	}
+	if query := strings.TrimSpace(feedback.Get("web_query").Str); query != "" && s.Settings.Search.Key != "" {
+		question := ""
+		if focus >= 0 {
+			question = strings.TrimSpace(messageMarker.ReplaceAllString(unread[focus].Content, ""))
+		}
+		lines, err := external.Search(s.ctx, s.HTTP, s.Settings.Search, query, question)
+		if err != nil {
+			log.Print(err)
+		} else {
+			fields["web_results"] = lines
+		}
+	}
+	args := map[string]string{}
+	keys := prompts.ChatFields
+	var album map[string]images.Media
+	if s.Settings.Image.Model != "" {
+		args["photo_guideline"] = prompts.PhotoGuideline
+		args["photo_output"] = prompts.PhotoOutput
+		args["photo_note"] = "，要发照片时 photo 按第 8b 条填"
+		keys = slices.Concat(keys, []string{"album", "photos_last_hour", "photo_ready"})
+		s.photoTimes = slices.DeleteFunc(s.photoTimes, func(t time.Time) bool { return time.Since(t) >= time.Hour })
+		fields["photos_last_hour"] = len(s.photoTimes)
+		fields["photo_ready"] = time.Now().After(s.photoReady)
+		fields["album"], album, err = s.Images.Album(s.ctx, state.Preset, queries)
+		if err != nil {
+			log.Print(err)
+		}
+	}
+	if feed := status.RecentFeed(); len(feed) > 0 && len(queries) > 0 {
+		e := s.Settings.Rerank
+		ranks, err := memory.Rerank(s.ctx, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)
+		if err != nil {
+			log.Printf("动态重排失败: %v", err)
+		}
+		selected := []string{}
+		for _, rank := range ranks[:min(2, len(ranks))] {
+			selected = append(selected, feed[rank.Index])
+		}
+		fields["feed"] = selected
+	}
+	// Feedback、搜索和相册请求期间，消息可能已撤回或补齐图片。保持原下标和本轮边界。
+	inputs := s.chatMessages(fields, history[:start], unread, focus)
+	prompt, err := prompts.Dynamic(prompts.Chat, keys, fields, args)
+	if err != nil {
+		log.Print(err)
+		return 0
+	}
+	answer, err := s.Chat.Generate(s.ctx, s.ID, prompts.ChatSystemPrompt, prompt, inputs...)
+	if err != nil {
+		log.Print(err)
+		return 0
+	}
+	if !answer.Get("reply").IsArray() {
+		return 0
+	}
+	replies := parseReplies(answer.Get("reply").Array(), album, true)
+	if len(replies) == 0 {
+		return 0
+	}
+	s.partners = map[string]bool{}
+	if statusUpdate := answer.Get("status"); statusUpdate.IsObject() {
+		if err := s.Timeline.Apply(s.ctx, state.Preset, status, statusUpdate, "chat"); err != nil {
+			log.Print(err)
+		}
+	}
+	if answer.Get("threads.#").Int() > 0 {
+		err := storage.Write(s.DB, func(tx *sql.Tx) error { return threads.Close(tx, answer.Get("threads")) })
+		if err != nil {
+			log.Print(err)
+		}
+	}
+	for i, m := range unread {
+		if fields["focus"] != nil && i != focus {
+			continue
+		}
+		if m.Name != s.Role.Name && m.User != messages.GroupBot {
+			s.partners[m.User] = true
+		}
+	}
+	if delay := time.Until(state.Spoke.Add(16 * time.Second)); delay > 0 {
+		select {
+		case <-s.ctx.Done():
+			return 0
+		case <-time.After(delay):
+		}
+	}
+	s.dispatch(self, replies, history, album)
+	return 0
+}
+
+type reply struct {
+	content, target             string
+	tag, want                   string
+	photoRef, kind, description string
+}
+
+func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhoto bool) []reply {
+	var replies []reply
+	for _, item := range items {
+		if !item.IsObject() {
+			continue
+		}
+		r := reply{}
+		if content := item.Get("content"); content.Type != gjson.False && !(content.Type == gjson.Number && content.Float() == 0) {
+			r.content = strings.TrimSpace(content.String())
+		}
+		rawTarget := item.Get("target_id")
+		if rawTarget.Type == gjson.Number && rawTarget.Float() != 0 {
+			r.target = strconv.FormatInt(rawTarget.Int(), 10)
+		} else if target := strings.TrimSpace(rawTarget.Str); target != "" {
+			id, err := strconv.ParseInt(target, 10, 64)
+			if err != nil {
+				log.Print(err)
+			} else {
+				r.target = strconv.FormatInt(id, 10)
+			}
+		}
+		tag := strings.TrimSpace(item.Get("sticker.tag").Str)
+		if prompts.StickerTag(tag) {
+			r.tag = tag
+			r.want = strings.TrimSpace(item.Get("sticker.want").Str)
+		}
+		if photo := item.Get("photo"); allowPhoto && photo.IsObject() {
+			ref := strings.TrimSpace(photo.Get("ref").Str)
+			kind := strings.TrimSpace(photo.Get("kind").Str)
+			description := strings.TrimSpace(photo.Get("describe").Str)
+			if ref != "" {
+				if _, ok := album[ref]; ok {
+					r.photoRef = ref
+				}
+			} else if (kind == "selfie" || kind == "scene") && description != "" {
+				r.kind, r.description = kind, description
+			}
+		}
+		if r.content != "" || r.tag != "" || r.photoRef != "" || r.kind != "" {
+			replies = append(replies, r)
+		}
+	}
+	return replies
+}
+
+func (s *Session) dispatch(self int64, replies []reply, history []messages.Message, album map[string]images.Media) {
+	photoUsed, stickerUsed := false, false
+	for i, item := range replies {
+		content := item.content
+		var media images.Media
+		var err error
+		if item.kind != "" || item.photoRef != "" {
+			if s.Settings.Image.Model == "" || photoUsed || time.Now().Before(s.photoReady) {
+				continue
+			}
+			photoUsed = true
+			if ref := item.photoRef; ref != "" {
+				media = album[ref]
+				if media.ID == 0 {
+					continue
+				}
+				media.Data, err = os.ReadFile(filepath.Join(s.Settings.DataDir, "photos", media.Digest+".jpg"))
+			} else {
+				media, err = s.Images.Photo(s.ctx, s.ID, s.Role, item.kind, item.description)
+			}
+			if err != nil {
+				log.Print(err)
+				if !errors.Is(err, images.Blocked) && !errors.Is(err, images.MissingPortrait) {
+					s.photoReady = time.Now().Add(10 * time.Minute)
+				}
+				continue
+			}
+		} else if item.tag != "" && !stickerUsed {
+			stickerUsed = true
+			media, err = s.Images.Sticker(s.ctx, item.tag, item.want)
+			if err != nil {
+				log.Print(err)
+			}
+		}
+		if content == "" && len(media.Data) == 0 {
+			continue
+		}
+		target := item.target
+		if !slices.ContainsFunc(history, func(m messages.Message) bool { return m.ID == target }) {
+			target = ""
+		}
+		if content != "" {
+			if err := s.sendOne(self, content, target, images.Media{}); err != nil {
+				log.Print(err)
+			}
+			target = ""
+			if (len(media.Data) > 0 || i+1 < len(replies)) && !s.pause(content) {
+				return
+			}
+		}
+		if len(media.Data) > 0 {
+			if err := s.sendOne(self, "", target, media); err != nil {
+				log.Print(err)
+			}
+			if i+1 < len(replies) && !s.pause(media.Caption) {
+				return
+			}
+		}
+	}
+}
+
+func (s *Session) pause(text string) bool {
+	delay := min(5*time.Second, time.Second+time.Duration(utf8.RuneCountInString(text))*100*time.Millisecond)
+	select {
+	case <-s.ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
+func (s *Session) sendOne(self int64, content, target string, media images.Media) error {
+	s.sending.Lock()
+	defer s.sending.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	muted := time.Now().Before(s.mutedUntil)
+	s.mu.Unlock()
+	if muted {
+		return errors.New("禁言期间取消发送")
+	}
+	id, err := s.Send(s.ctx, self, s.ID, content, target, media)
+	if err != nil {
+		return err
+	}
+	if len(media.Data) > 0 {
+		label := "图片"
+		if media.Kind == "sticker" {
+			label = "表情包"
+		} else {
+			s.photoTimes = append(s.photoTimes, time.Now())
+		}
+		content += "[" + label + ": " + media.Caption + "]"
+		if err := s.Images.Sent(s.ctx, s.ID, s.Snapshot().Preset, media); err != nil {
+			log.Print(err)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.Spoke = time.Now()
+	m := messages.Message{ID: id, Name: s.Role.Name, User: strconv.FormatInt(self, 10), Content: content, Time: s.state.Spoke}
+	if err := s.remember(m); err != nil {
+		return err
+	}
+	_, err = s.DB.Exec(`UPDATE nyabot_sessions SET last_speak_time=? WHERE id=?`, storage.Stamp(m.Time), s.ID)
+	return err
+}

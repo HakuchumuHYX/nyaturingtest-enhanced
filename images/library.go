@@ -1,0 +1,260 @@
+package images
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha1"
+	"encoding/binary"
+	"fmt"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"hakubot-autochat/plugins/nyaturingtest/config"
+	"hakubot-autochat/plugins/nyaturingtest/memory"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+type choice struct {
+	Media
+	Ext, Last, Created, Model, Text string
+	Score                           float32
+	Vector                          []byte
+}
+
+func (l *Library) Block(ctx context.Context, url string) error {
+	data, err := l.Fetch(ctx, url)
+	if err != nil {
+		return err
+	}
+	digest := fmt.Sprintf("%x", sha1.Sum(data))
+	_, err = l.DB.Exec(`INSERT INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,embedding_model,blocked,created_at,seen_count)
+		VALUES(?,'','','','[]','','',1,?,0) ON CONFLICT(digest) DO UPDATE SET blocked=1,embedding=NULL`, digest, storage.Stamp(time.Now()))
+	if err != nil {
+		return err
+	}
+	for _, ext := range []string{"jpg", "png", "gif", "webp"} {
+		remove(filepath.Join(l.Settings.DataDir, "stickers", digest+"."+ext))
+	}
+	remove(filepath.Join(config.CacheDir, "caption", digest+".txt"))
+	return nil
+}
+
+func remove(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.Print(err)
+	}
+}
+
+func (l *Library) DeletePhoto(group, id string) error {
+	m, found, err := storage.Original(l.DB, group, id)
+	if err != nil {
+		return err
+	}
+	_, tail, ok := strings.Cut(m.Content, "[图片: ")
+	if !ok || !found || !strings.HasSuffix(tail, "]") {
+		return fmt.Errorf("引用消息无照片")
+	}
+	var digest string
+	err = l.DB.QueryRow(`DELETE FROM nyabot_photos WHERE id=(SELECT id FROM nyabot_photos WHERE caption=?
+		AND preset=(SELECT preset FROM nyabot_sessions WHERE id=?) ORDER BY last_sent_at DESC LIMIT 1) RETURNING digest`,
+		strings.TrimSuffix(tail, "]"), group).Scan(&digest)
+	if err != nil {
+		return err
+	}
+	remove(filepath.Join(l.Settings.DataDir, "photos", digest+".jpg"))
+	remove(filepath.Join(config.CacheDir, "caption", digest+".txt"))
+	return nil
+}
+
+func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string) {
+	vectors, err := memory.Embed(ctx, l.HTTP, l.Settings.Embedding, []string{text}, "")
+	if err != nil {
+		log.Printf("媒体向量待补算: %v", err)
+		return nil, ""
+	}
+	return memory.Blob(vectors[0]), l.Settings.Embedding.Model
+}
+
+func (l *Library) selectMedia(ctx context.Context, filter string, queries []string, sticker bool) ([]choice, error) {
+	sql := `SELECT id,digest,kind,caption,'jpg',substr(created_at,1,10),substr(last_sent_at,1,10),embedding,embedding_model
+		FROM nyabot_photos WHERE preset=? ORDER BY last_sent_at DESC`
+	if sticker {
+		sql = `SELECT 0,digest,'sticker',reaction,ext,'',coalesce(last_sent_at,''),embedding,embedding_model FROM nyabot_stickers
+			WHERE blocked=0 AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?) ORDER BY last_sent_at`
+	}
+	rows, err := l.DB.Query(sql, filter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var matches []choice
+	for rows.Next() {
+		var c choice
+		if err := rows.Scan(&c.ID, &c.Digest, &c.Kind, &c.Caption, &c.Ext, &c.Created, &c.Last, &c.Vector, &c.Model); err != nil {
+			return nil, err
+		}
+		matches = append(matches, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matches) == 0 || len(queries) == 0 {
+		return matches, nil
+	}
+	model := l.Settings.Embedding
+	prefix := "Instruct: Given a group chat message, retrieve a photo from the phone album that is relevant to it\nQuery: "
+	if sticker {
+		prefix = "Instruct: Given the reaction a chat member wants to express, retrieve a sticker whose description matches it\nQuery: "
+	} else {
+		var stale []int
+		var texts []string
+		for i := range matches {
+			c := &matches[i]
+			c.Text, err = memory.PhotoText(c.Caption, c.Created)
+			if err != nil {
+				return nil, err
+			}
+			if len(c.Vector) == 0 || c.Model != model.Model {
+				stale = append(stale, i)
+				texts = append(texts, c.Text)
+			}
+		}
+		if len(stale) > 0 {
+			vectors, err := memory.Embed(ctx, l.HTTP, model, texts, "")
+			if err != nil {
+				return nil, err
+			}
+			for i, idx := range stale {
+				c := &matches[idx]
+				c.Vector = memory.Blob(vectors[i])
+				c.Model = model.Model
+				if _, err := l.DB.ExecContext(ctx, `UPDATE nyabot_photos SET embedding=?,embedding_model=? WHERE id=?`, c.Vector, c.Model, c.ID); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	scored := slices.DeleteFunc(slices.Clone(matches), func(c choice) bool { return len(c.Vector) == 0 || c.Model != model.Model })
+	if len(scored) == 0 {
+		return matches, nil
+	}
+	vectors, err := memory.Embed(ctx, l.HTTP, model, queries, prefix)
+	if err != nil {
+		if !sticker {
+			return nil, err
+		}
+		log.Print(err)
+		return matches, nil
+	}
+	matches = scored
+	for i, item := range matches {
+		matches[i].Score = -math.MaxFloat32
+		for _, v := range vectors {
+			if len(item.Vector) != 4*len(v) {
+				return nil, fmt.Errorf("图片向量维度不符")
+			}
+			var score float32
+			for j, x := range v {
+				score += x * math.Float32frombits(binary.LittleEndian.Uint32(item.Vector[4*j:]))
+			}
+			matches[i].Score = max(matches[i].Score, score)
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b choice) int { return cmp.Compare(b.Score, a.Score) })
+	return matches, nil
+}
+
+func (l *Library) Sticker(ctx context.Context, tag, want string) (Media, error) {
+	var queries []string
+	if want != "" {
+		queries = []string{want}
+	}
+	choices, err := l.selectMedia(ctx, tag, queries, true)
+	if err != nil || len(choices) == 0 {
+		return Media{}, err
+	}
+	pick := slices.MinFunc(choices[:min(3, len(choices))], func(a, b choice) int { return cmp.Compare(a.Last, b.Last) })
+	pick.Data, err = os.ReadFile(filepath.Join(l.Settings.DataDir, "stickers", pick.Digest+"."+pick.Ext))
+	return pick.Media, err
+}
+
+type AlbumItem struct {
+	Ref      string `json:"ref"`
+	Taken    string `json:"taken"`
+	LastSent string `json:"last_sent"`
+	Caption  string `json:"caption"`
+}
+
+func (l *Library) Album(ctx context.Context, preset string, queries []string) ([]AlbumItem, map[string]Media, error) {
+	items := []AlbumItem{}
+	choices, err := l.selectMedia(ctx, preset, queries, false)
+	if err != nil {
+		return items, nil, err
+	}
+
+	refs := map[string]Media{}
+	if len(choices) == 0 || len(queries) == 0 {
+		return items, refs, nil
+	}
+	choices = choices[:min(8, len(choices))]
+	var docs []string
+	for _, c := range choices {
+		docs = append(docs, c.Text)
+	}
+	e := l.Settings.Rerank
+	result, err := memory.Rerank(ctx, l.HTTP, e.Endpoint, queries[0], docs, "", e.Threshold)
+	if err != nil {
+		return items, refs, err
+	}
+	for _, r := range result {
+		c := choices[r.Index]
+		ref := fmt.Sprintf("p%d", c.ID)
+		items = append(items, AlbumItem{ref, c.Created, c.Last, c.Caption})
+		refs[ref] = c.Media
+		if len(items) == 3 {
+			break
+		}
+	}
+	return items, refs, nil
+}
+
+func (l *Library) Prune(sticker bool) error {
+	now := time.Now()
+	query := `DELETE FROM nyabot_photos WHERE last_sent_at<? RETURNING digest,'jpg'`
+	args := []any{storage.Stamp(now.AddDate(0, 0, -180))}
+	folder := "photos"
+	if sticker {
+		folder = "stickers"
+		query = `DELETE FROM nyabot_stickers WHERE blocked=0 AND source LIKE 'group:%' AND
+			((seen_count<=1 AND last_sent_at IS NULL AND created_at<=?) OR max(last_seen_at,coalesce(last_sent_at,''))<=?)
+			RETURNING digest,ext`
+		args = []any{storage.Stamp(now.AddDate(0, 0, -3)), storage.Stamp(now.AddDate(0, 0, -7))}
+	}
+	rows, err := l.DB.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var files []string
+	for rows.Next() {
+		var digest, ext string
+		if err := rows.Scan(&digest, &ext); err != nil {
+			return err
+		}
+		files = append(files, filepath.Join(l.Settings.DataDir, folder, digest+"."+ext))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, path := range files {
+		if err := os.Remove(path); err != nil {
+			log.Print(err)
+		}
+	}
+	return nil
+}

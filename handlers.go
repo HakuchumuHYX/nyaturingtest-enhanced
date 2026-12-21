@@ -1,0 +1,665 @@
+package nyaturingtest
+
+import (
+	"cmp"
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/message"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
+
+	"hakubot-autochat/plugins/nyaturingtest/cards"
+	"hakubot-autochat/plugins/nyaturingtest/chat"
+	"hakubot-autochat/plugins/nyaturingtest/config"
+	"hakubot-autochat/plugins/nyaturingtest/messages"
+	"hakubot-autochat/plugins/nyaturingtest/persona"
+	"hakubot-autochat/plugins/nyaturingtest/storage"
+)
+
+func (p *Plugin) handle(ctx *zero.Ctx) {
+	e := ctx.Event
+	p.mu.RLock()
+	if p.ctx.Err() != nil {
+		p.mu.RUnlock()
+		return
+	}
+	p.handlers.Add(1)
+	p.mu.RUnlock()
+	defer p.handlers.Done()
+	group := strconv.FormatInt(e.GroupID, 10)
+	if e.PostType == "message" && e.MessageType == "group" {
+		cmd, _, _ := strings.Cut(strings.TrimSpace(e.Message.ExtractPlainText()), " ")
+		if cmd == "memory" || cmd == "查询记忆" {
+			p.query(ctx, group)
+			return
+		}
+	}
+	if e.PostType == "message" && zero.SuperUserPermission(ctx) {
+		text := strings.TrimSpace(e.Message.ExtractPlainText())
+		if group != "0" && (text == "stickerdel" || text == "photodel") {
+			id := e.RawEvent.Get(`message.#(type=="reply").data.id`).String()
+			if id == "" {
+				if text == "photodel" {
+					ctx.Send("用法：回复她发的照片，发 photodel")
+				} else {
+					ctx.Send("用法：回复一条带图的消息，发 stickerdel")
+				}
+				return
+			}
+			var err error
+			if text == "stickerdel" {
+				original, lookupErr := action(p.ctx, e.SelfID, "get_msg", map[string]any{"message_id": id})
+				if lookupErr != nil {
+					log.Print(lookupErr)
+					ctx.Send("获取原消息失败")
+					return
+				}
+				err = p.Images.Block(p.ctx, original.Get(`message.#(type=="image").data.url`).Str)
+			} else {
+				err = p.Images.DeletePhoto(group, id)
+			}
+			if err != nil {
+				log.Print(err)
+				ctx.Send("未能删除图片")
+				return
+			}
+			ctx.Send("已删除")
+			return
+		}
+		if group != "0" && (text == "token统计" || text == "autochat token统计") {
+			views, err := p.tokens(group)
+			if err != nil {
+				p.Store.Warningf("统计读取失败: %v", err)
+				ctx.Send("统计读取失败")
+				return
+			}
+			sections, fallback := cards.TokenStats(views)
+			p.card(ctx, "token_stats", map[string]string{"sections": sections, "date": time.Now().Format("统计至 1 月 2 日 15:04")}, fallback)
+			return
+		}
+		cmd, rest, _ := strings.Cut(text, " ")
+		cmd = cmp.Or(aliases[cmd], cmd)
+		rest = strings.TrimSpace(rest)
+		if group == "0" && slices.Contains([]string{"status", "persona", "group_notes", "reset", "presets", "set_preset"}, cmd) {
+			group, rest, _ = strings.Cut(rest, " ")
+			if group == "" {
+				ctx.Send("请提供<群号>")
+				return
+			}
+			id, err := strconv.ParseInt(group, 10, 64)
+			if err != nil {
+				log.Print(err)
+				ctx.Send("群号必须是数字")
+				return
+			}
+			group = strconv.FormatInt(id, 10)
+			rest = strings.TrimSpace(rest)
+		}
+		if cmd == "backup_data" {
+			ctx.Send("开始手动备份 NyaTuringTest 数据，请稍候...")
+			if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
+				log.Print(err)
+				p.Store.Diagnostic("ERROR", err.Error())
+				ctx.Send("备份失败，请检查日志和数据目录。")
+			} else {
+				ctx.Send("备份完成！")
+			}
+			return
+		}
+		if cmd == "status" || cmd == "persona" || cmd == "group_notes" {
+			p.showGroup(ctx, group, cmd)
+			return
+		}
+		if cmd == "reset" && strings.EqualFold(rest, "confirm") {
+			p.mu.RLock()
+			enabled := p.sessions[group] != nil
+			p.mu.RUnlock()
+			if enabled {
+				ctx.Send("即将重置，会先执行一次数据备份...")
+			}
+		}
+		response, err := p.command(group, cmd, rest)
+		if err != nil {
+			log.Print(err)
+			p.Store.Diagnostic("ERROR", err.Error())
+			response = "操作失败，请检查日志。"
+		}
+		if response != "" {
+			ctx.Send(message.Message{message.Text(response)})
+			return
+		}
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	s := p.sessions[group]
+	if s == nil || p.ctx.Err() != nil {
+		return
+	}
+	raw := e.RawEvent
+	var m messages.Message
+	if e.PostType == "notice" {
+		user := raw.Get("user_id").String()
+		m = messages.Message{ID: uuid.NewString(), User: user, Name: user, Time: time.Now(), Notice: true}
+		if e.UserID == e.SelfID {
+			m.Name = s.Role.Name
+		}
+		switch e.NoticeType {
+		case "group_msg_emoji_like":
+			if raw.Get("sub_type").Str != "add" || !raw.Get("likes.0").Exists() {
+				return
+			}
+			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			m.ReactionID = raw.Get("message_id").String()
+			if err := s.Reaction(m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
+				log.Print(err)
+			}
+			return
+		case "group_recall":
+			content := "[撤回了一条消息]"
+			if raw.Get("operator_id").String() != user {
+				content = "[一条消息被管理员撤回了]"
+			}
+			if err := s.Recall(raw.Get("message_id").String(), content); err != nil {
+				log.Print(err)
+			}
+			return
+		case "notify":
+			if raw.Get("sub_type").Str != "poke" {
+				return
+			}
+			m.Poke = true
+			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			target := raw.Get("target_id").String()
+			name := cmp.Or(s.MemberName(e.SelfID, target, false), target)
+			m.ToMe = raw.Get("target_id").Int() == e.SelfID
+			if !m.ToMe {
+				m.Mentions = map[string]string{target: name}
+			}
+			m.Content = "[戳一戳: " + cmp.Or(raw.Get("action").Str, "戳了戳") + " " + name + raw.Get("suffix").Str + "]"
+		case "group_ban", "group_increase", "group_decrease":
+			op, sub := raw.Get("operator_id").String(), raw.Get("sub_type").Str
+			name := func(id string) string { return cmp.Or(s.MemberName(e.SelfID, id, true), id) }
+			if e.NoticeType != "group_ban" {
+				s.InvalidateGroupInfo()
+			}
+			switch e.NoticeType {
+			case "group_increase":
+				if e.UserID == e.SelfID {
+					return
+				}
+				m.Content = "[加入了群聊]"
+				if sub == "invite" && op != "0" && op != user {
+					m.Mentions = map[string]string{op: name(op)}
+					m.Content = "[被 " + m.Mentions[op] + " 邀请进群]"
+				}
+			case "group_decrease":
+				if sub == "kick_me" {
+					return
+				}
+				m.Content = "[退群了]"
+				if sub == "kick" {
+					m.User = op
+					m.Mentions = map[string]string{user: name(user)}
+					m.Content = "[把 " + m.Mentions[user] + " 移出了群聊]"
+				}
+			case "group_ban":
+				m.User = op
+				seconds := raw.Get("duration").Int()
+				if e.UserID == e.SelfID || e.UserID == 0 {
+					s.Mute(time.Duration(seconds) * time.Second)
+				}
+				if user == "0" {
+					m.Content = "[关闭了全员禁言]"
+					if sub == "ban" {
+						m.Content = "[开启了全员禁言]"
+					}
+					break
+				}
+				target := "你"
+				if e.UserID != e.SelfID {
+					target = name(user)
+					m.Mentions = map[string]string{user: target}
+				}
+				m.Content = "[解除了 " + target + " 的禁言]"
+				if sub == "ban" {
+					m.Content = fmt.Sprintf("[禁言了 %s %s]", target, banDuration(seconds))
+				}
+			}
+			m.Name = name(m.User)
+		default:
+			return
+		}
+		if !m.Poke || m.Name == s.Role.Name {
+			if err := s.RecordAction(m); err != nil {
+				log.Print(err)
+			}
+			return
+		}
+	} else {
+		if e.MessageType != "group" {
+			return
+		}
+		m = s.ReadMessage(e.SelfID, raw)
+	}
+	if m.Content != "" {
+		if err := s.Enqueue(m, e.SelfID); err != nil {
+			log.Print(err)
+		}
+	}
+}
+
+func banDuration(seconds int64) string {
+	minutes := max(1, seconds/60)
+	if minutes < 60 {
+		return fmt.Sprintf("%d 分钟", minutes)
+	}
+	if minutes < 1440 {
+		return fmt.Sprintf("%d 小时", minutes/60)
+	}
+	return fmt.Sprintf("%d 天", minutes/1440)
+}
+
+func (p *Plugin) card(ctx *zero.Ctx, page string, fields map[string]string, fallback string) {
+	image, err := cards.Render(p.ctx, p.Settings.BrowserPath, page, fields)
+	if err != nil {
+		p.Store.Warningf("卡片 %s 渲染失败: %v", page, err)
+		ctx.Send(message.Message{message.Text(fallback)})
+		return
+	}
+	ctx.Send(message.Message{message.ImageBytes(image)})
+}
+
+func (p *Plugin) query(ctx *zero.Ctx, group string) {
+	p.mu.RLock()
+	s := p.sessions[group]
+	p.mu.RUnlock()
+	if s == nil {
+		ctx.Send("本群尚未启用 AI 功能。")
+		return
+	}
+	user := strconv.FormatInt(ctx.Event.UserID, 10)
+	if wait := s.QuerySlot(user); wait > 0 {
+		ctx.Send(fmt.Sprintf("记忆回溯正在冷却，请约 %d 秒后再试。", max(1, int(wait.Seconds()+.5))))
+		return
+	}
+	target := user
+	for _, segment := range ctx.Event.Message {
+		if segment.Type == "at" {
+			target = segment.Data["qq"]
+			break
+		}
+	}
+	ctx.Send("正在回溯记忆深处...")
+	if s.Role.Name == "" {
+		ctx.Send("本群还没设人设，先 set_preset 吧。")
+		return
+	}
+	name := cmp.Or(s.MemberName(ctx.Event.SelfID, target, false), target)
+	page, err := s.Impression(target, name)
+	if err != nil {
+		log.Print(err)
+		ctx.Send("大脑处理过载，记忆读取失败，请稍后再试。")
+		return
+	}
+	if page == nil {
+		if target == user {
+			ctx.Send("我对你还没有形成具体的印象呢，多和我聊聊天吧！")
+		} else {
+			ctx.Send("我的记忆中暂时没有关于 " + name + " 的印象。")
+		}
+		return
+	}
+	avatarCtx, cancel := context.WithTimeout(p.ctx, 5*time.Second)
+	defer cancel()
+	avatar, err := p.Images.Fetch(avatarCtx, "https://q1.qlogo.cn/g?b=qq&nk="+target+"&s=640")
+	if err != nil {
+		p.Store.Warningf("印象卡片头像获取失败: %v", err)
+	}
+	p.card(ctx, "impression", page.Fields(time.Now(), avatar), page.Fallback())
+}
+
+func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
+	p.mu.RLock()
+	s := p.sessions[group]
+	p.mu.RUnlock()
+	if s == nil {
+		ctx.Send(disabledGroup)
+		return
+	}
+	state := s.Snapshot()
+	name, _ := p.groupNames(true)[group].(string)
+	name = cmp.Or(name, group)
+	if cmd == "group_notes" {
+		var notes, date string
+		err := p.DB.QueryRow(`SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, group).Scan(&notes, &date)
+		if err != nil {
+			log.Print(err)
+			ctx.Send("读取群志失败")
+			return
+		}
+		if notes == "" {
+			ctx.Send("本群还没有群志（每天 03:30 整理）")
+			return
+		}
+		updated, err := storage.ParseTime(date)
+		if err != nil {
+			p.Store.Warningf("群志整理时间无效: %v", err)
+		}
+		p.card(ctx, "notes", cards.Notes(name, notes, updated), "群志：\n"+notes)
+		return
+	}
+	status, err := persona.Load(p.DB, state.Preset)
+	if err != nil {
+		log.Print(err)
+		ctx.Send("读取人设状态失败")
+		return
+	}
+	if cmd == "status" {
+		view := s.Overview()
+		groupView := cards.GroupView{Name: name, Summary: state.Summary, Mood: chat.Mood(state, true), Unread: view["unread"].(int)}
+		look := "本次启动还没看过群"
+		if ms, ok := view["last_look_ms"].(int64); ok {
+			groupView.Look = time.UnixMilli(ms)
+			look = "上次看群 " + groupView.Look.Format("15:04")
+		}
+		groupState := fmt.Sprintf("未读 %v 条，%s；%s", groupView.Unread, look, groupView.Mood)
+		var muted string
+		if ms, ok := view["muted_until_ms"].(int64); ok {
+			groupView.Muted = time.UnixMilli(ms)
+			muted = "，禁言到 " + groupView.Muted.Format("01-02 15:04")
+		}
+		summary := "\n摘要：" + cmp.Or(state.Summary, "无")
+
+		calls := p.Timeline.CallCount(state.Preset)
+		fallback := "\n人设：" + cmp.Or(state.Preset, "未设（不说话）") + muted + "\n" +
+			status.StatusText(calls) + "\n本群：" + groupState + summary
+		if s.Role.Name == "" || !status.Timeline.Exists() {
+			ctx.Send(message.Message{message.Text(fallback)})
+			return
+		}
+		fields := cards.Status(s.Role.Name, groupView, status.Today(), status.Until, calls, status.Plan, time.Now())
+		var digest string
+		err := p.DB.QueryRow(`SELECT digest FROM nyabot_photos WHERE preset=? ORDER BY kind='selfie' DESC,created_at DESC LIMIT 1`, state.Preset).Scan(&digest)
+		if err == nil && filepath.Base(digest) == digest {
+			if err := cards.Wallpaper(filepath.Join(p.Settings.DataDir, "photos", digest+".jpg"), fields); err != nil {
+				p.Store.Warningf("读取壁纸失败: %v", err)
+			}
+		} else if err != nil && err != sql.ErrNoRows {
+			p.Store.Warningf("读取壁纸失败: %v", err)
+		}
+		p.card(ctx, "status", fields, fallback)
+		return
+	}
+	if s.Role.Name == "" {
+		ctx.Send("本群还没设人设（或预设文件不在），先 set_preset")
+		return
+	}
+	rows, err := p.records(`SELECT cast(date AS text) AS day,scope,changes FROM nyabot_persona_history
+		WHERE ((scope='life' AND key=?) OR (scope='group' AND key=?)) AND changes NOT IN ('','无')
+		ORDER BY date DESC,id DESC`, state.Preset, group+":"+state.Preset)
+	if err != nil {
+		log.Print(err)
+		ctx.Send("读取人设改动失败")
+		return
+	}
+	var history []cards.Change
+	for _, row := range rows {
+		day, err := time.Parse(time.DateOnly, row["day"].(string))
+		if err != nil {
+			p.Store.Warningf("人设历史日期无效: %v", err)
+			continue
+		}
+		history = append(history, cards.Change{Day: day, Scope: row["scope"].(string), Text: row["changes"].(string)})
+	}
+	_, diary := status.Lines()
+	fields, fallback := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.Layer, name, history, diary, time.Now())
+	p.card(ctx, "persona", fields, fmt.Sprintf("人设：%s（%s）\n\n%s", state.Preset, s.Role.Name, fallback))
+}
+
+func modelKey(name string) string {
+	name = strings.TrimSpace(norm.NFKC.String(name))
+	return cases.Fold().String(name[strings.LastIndexByte(name, '/')+1:])
+}
+
+func (p *Plugin) tokens(group string) (map[string][]cards.Usage, error) {
+	models := map[string]string{}
+	for _, name := range []string{p.Settings.Chat.Model, p.Settings.Feedback.Model, p.Settings.Background.Model} {
+		models[modelKey(name)] = name
+	}
+	now := time.Now()
+	result := map[string][]cards.Usage{}
+	for _, view := range []struct{ title, id, since string }{
+		{"今日本群", group, now.Format(time.DateOnly)},
+		{"今日全部", "", now.Format(time.DateOnly)},
+		{"近七日本群", group, now.AddDate(0, 0, -6).Format(time.DateOnly)},
+		{"近七日全部", "", now.AddDate(0, 0, -6).Format(time.DateOnly)},
+		{"累计全部", "", ""},
+	} {
+		rows, err := p.DB.Query(`SELECT model_name,sum(prompt_tokens),sum(completion_tokens),sum(reasoning_tokens)
+			FROM nyabot_daily_token_usage WHERE day>=? AND (?='' OR session_id=?) GROUP BY model_name ORDER BY min(id)`, view.since, view.id, view.id)
+		if err != nil {
+			return nil, err
+		}
+		indices := map[string]int{}
+		for rows.Next() {
+			var model string
+			var input, output, reasoning int64
+			if err := rows.Scan(&model, &input, &output, &reasoning); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			name, ok := models[modelKey(model)]
+			if !ok {
+				continue
+			}
+			index, exists := indices[name]
+			if !exists {
+				index = len(result[view.title])
+				indices[name] = index
+				result[view.title] = append(result[view.title], cards.Usage{Model: name})
+			}
+			usage := &result[view.title][index]
+			usage.Input += input
+			usage.Output += output
+			usage.Reasoning += reasoning
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+var aliases = map[string]string{
+	"帮助": "help", "群组列表": "list_groups", "备份数据": "backup_data", "状态": "status",
+	"preset": "presets", "set_presets": "set_preset", "人设": "persona", "群志": "group_notes",
+	"查看群志": "group_notes", "重置": "reset",
+}
+
+const disabledGroup = "本群 Autochat 未启用，请先使用 autochat enable"
+
+func helpText(private bool) string {
+	commands := []struct{ usage, description, privateUsage string }{
+		{"autochat <enable/disable>", "在本群启用或禁用 Autochat", ""},
+		{"status", "查看她现在在做什么、今天最近几段和本群状态", "status <群号>"},
+		{"presets", "查看可用预设", "presets <群号>"},
+		{"set_preset <文件名>", "加载预设", "set_preset <群号> <文件名>"},
+		{"persona", "查看人生线、本群的她和最近的改动", "persona <群号>"},
+		{"group_notes", "查看本群群志原文", "group_notes <群号>"},
+		{"reset confirm", "先备份再完全重置本群", "reset <群号> confirm"},
+		{"token统计", "查看当前 chat / feedback / background 模型的 Token 用量", ""},
+		{"stickerdel", "回复一张图：从表情包库删掉并拉黑，以后只描述不收", ""},
+		{"photodel", "回复她发的照片：从相册删掉，各群都翻不到了", ""},
+		{"backup_data", "手动触发数据备份", "backup_data"},
+		{"help", "显示帮助", "help"},
+	}
+	title := "可用命令:"
+	if private {
+		title = "可用命令(私聊需加群号):"
+	}
+	lines := []string{title}
+	for _, item := range commands {
+		usage := item.usage
+		if private {
+			usage = cmp.Or(item.privateUsage, usage)
+		} else if usage == "help" {
+			continue
+		}
+		lines = append(lines, "- "+usage+" - "+item.description)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func presetList(presets map[string]config.Preset) string {
+	var entries []string
+	for name, role := range presets {
+		if role.Hidden {
+			continue
+		}
+		seed, _, _ := strings.Cut(role.Seed, "。")
+		entries = append(entries, fmt.Sprintf("- %s: %s %s\n", name, role.Name, seed))
+	}
+	slices.Sort(entries)
+	return "可选的预设:\n" + strings.Join(entries, "")
+}
+
+func (p *Plugin) command(group, cmd, rest string) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx.Err() != nil {
+		return "", p.ctx.Err()
+	}
+	switch cmd {
+	case "help":
+		return helpText(group == "0"), nil
+	case "list_groups":
+		if group != "0" {
+			return "", nil
+		}
+		var groups []string
+		for id := range p.sessions {
+			groups = append(groups, id)
+		}
+		if len(groups) == 0 {
+			return "没有启用的群组", nil
+		}
+		slices.Sort(groups)
+		return "启用的群组:\n- " + strings.Join(groups, "\n- ") + "\n", nil
+	case "autochat":
+		if group == "0" {
+			return "", nil
+		}
+		cmd, rest, _ = strings.Cut(rest, " ")
+		cmd = strings.ToLower(cmd)
+		rest = strings.TrimSpace(rest)
+		if cmd != "enable" && cmd != "disable" {
+			return "指令格式错误。请使用: autochat enable [预设] 或 autochat disable", nil
+		}
+	case "presets":
+	case "set_preset":
+		if rest == "" {
+			return "请提供<预设文件名>", nil
+		}
+	case "reset":
+		if !strings.EqualFold(rest, "confirm") {
+			return "危险操作：将清空本群会话、记忆和画像。确认执行请发送：reset confirm", nil
+		}
+	default:
+		return "", nil
+	}
+	s := p.sessions[group]
+	if cmd != "enable" && s == nil {
+		if cmd == "disable" {
+			return "本群 Autochat 未启用", nil
+		}
+		return disabledGroup, nil
+	}
+	switch cmd {
+	case "disable":
+		if _, err := p.DB.Exec(`DELETE FROM nyabot_enabled_groups WHERE group_id=?`, group); err != nil {
+			return "", err
+		}
+		s.Stop()
+		delete(p.sessions, group)
+		return "Autochat 已在本群禁用", nil
+	case "reset":
+		s.Stop()
+		if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
+			log.Print(err)
+			p.Store.Diagnostic("ERROR", err.Error())
+			return "备份失败，已中止重置；会话、记忆和画像均未清除。", p.restart(group)
+		}
+		err := storage.Reset(p.DB, group)
+		if restartErr := p.restart(group); restartErr != nil {
+			return "", restartErr
+		}
+		return "已重置会话", err
+	}
+	if cmd == "enable" && s != nil {
+		if rest != "" {
+			return "本群 Autochat 已处于启用状态\n换人设请用 set_preset <文件名>", nil
+		}
+		return "本群 Autochat 已处于启用状态", nil
+	}
+	presets := config.Presets()
+	if cmd == "enable" && rest == "" {
+		err := p.DB.QueryRow(`SELECT preset FROM nyabot_sessions WHERE id=?`, group).Scan(&rest)
+		if err != nil && err != sql.ErrNoRows {
+			return "", err
+		}
+	}
+	if cmd == "presets" {
+		return presetList(presets) + "使用方法: set_presets <预设名称>\n", nil
+	}
+	if rest == "" {
+		return "第一次启用要先选人设。\n" + presetList(presets) + "用法: autochat enable <预设>", nil
+	}
+	requested := rest
+	if _, ok := presets[rest+".json"]; ok {
+		rest += ".json"
+	}
+	if _, ok := presets[rest]; !ok {
+		if cmd == "enable" {
+			return "不存在的预设: " + rest + "\n" + presetList(presets), nil
+		}
+		return "不存在的预设: " + rest, nil
+	}
+	if s != nil {
+		s.Stop()
+	}
+	if err := storage.Enable(p.DB, group, rest); err != nil {
+		if s != nil {
+			if restoreErr := p.restart(group); restoreErr != nil {
+				log.Print(restoreErr)
+			}
+		}
+		return "", err
+	}
+	if err := p.restart(group); err != nil {
+		return "", err
+	}
+	if cmd == "set_preset" {
+		return "预设已加载: " + requested, nil
+	}
+	return "Autochat 已在本群启用，人设：" + rest, nil
+}
+
+func (p *Plugin) restart(group string) error {
+	delete(p.sessions, group)
+	s, err := p.Runtime.Start(p.ctx, group)
+	if err != nil {
+		return err
+	}
+	p.sessions[group] = s
+	return nil
+}
