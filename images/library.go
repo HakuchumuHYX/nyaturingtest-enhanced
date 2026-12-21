@@ -97,7 +97,7 @@ func (l *Library) DeletePhoto(group, content string) (bool, error) {
 }
 
 func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string) {
-	vectors, err := memory.Embed(ctx, l.HTTP, l.Settings.Embedding, []string{text}, "")
+	vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, l.Settings.Embedding, []string{text}, "")
 	if err != nil {
 		log.Printf("媒体向量待补算: %v", err)
 		return nil, ""
@@ -154,7 +154,7 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 			}
 		}
 		if len(stale) > 0 {
-			vectors, err := memory.Embed(ctx, l.HTTP, model, texts, "")
+			vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, model, texts, "")
 			if err != nil {
 				return nil, err
 			}
@@ -172,7 +172,7 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 	if len(scored) == 0 {
 		return matches, nil
 	}
-	vectors, err := memory.Embed(ctx, l.HTTP, model, queries, prefix)
+	vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, model, queries, prefix)
 	if err != nil {
 		if !sticker {
 			return nil, err
@@ -236,7 +236,7 @@ func (l *Library) Album(ctx context.Context, preset string, queries []string) ([
 		docs = append(docs, c.Text)
 	}
 	e := l.Settings.Rerank
-	result, err := memory.Rerank(ctx, l.HTTP, e.Endpoint, queries[0], docs, "", e.Threshold)
+	result, err := memory.Rerank(ctx, l.Model.Store, l.HTTP, e.Endpoint, queries[0], docs, "", e.Threshold)
 	if err != nil {
 		return items, refs, err
 	}

@@ -1,13 +1,17 @@
 package nyaturingtest
 
 import (
+	"cmp"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,17 +35,20 @@ func (p *Plugin) serve() error {
 	mux := http.NewServeMux()
 	for _, path := range []string{"overview", "activity", "groups/{id}", "groups/{id}/tokens", "digest"} {
 		mux.HandleFunc("GET /nyaturingtest/api/"+path, func(w http.ResponseWriter, r *http.Request) {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+p.Settings.ConsoleToken)) != 1 {
-				http.Error(w, "Unauthorized", 401)
-				return
-			}
-			data, status, err := p.view(path, r)
-			if err != nil {
-				log.Print(err)
-				http.Error(w, "查询失败", 500)
-				return
-			}
 			w.Header().Set("Content-Type", "application/json")
+			var data any
+			var err error
+			status := http.StatusUnauthorized
+			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+p.Settings.ConsoleToken)) != 1 {
+				data = map[string]string{"detail": "Unauthorized"}
+			} else {
+				data, status, err = p.view(path, r)
+				if err != nil {
+					p.Store.Warningf("控制台查询失败: %v", err)
+					status = 500
+					data = map[string]string{"detail": "查询失败"}
+				}
+			}
 			w.WriteHeader(status)
 			if err := json.NewEncoder(w).Encode(data); err != nil {
 				log.Print(err)
@@ -100,7 +107,7 @@ func (p *Plugin) groupNames(refresh bool) map[string]any {
 	p.namesAt = time.Now()
 	data, err := p.Action(p.ctx, self, "get_group_list", nil)
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("拉取群名失败: %v", err)
 		return p.names
 	}
 	names := map[string]any{}
@@ -111,33 +118,85 @@ func (p *Plugin) groupNames(refresh bool) map[string]any {
 	return names
 }
 
+func invalidParameter(location, name string, input any, kind, message string) (any, int, error) {
+	detail := map[string]any{"loc": []string{location, name}, "input": input, "type": kind, "msg": message}
+	return map[string]any{"detail": []any{detail}}, 422, nil
+}
+
+type tokenModel struct {
+	Model      string `json:"model"`
+	Prompt     int64  `json:"prompt"`
+	Completion int64  `json:"completion"`
+	Reasoning  int64  `json:"reasoning"`
+	Requests   int64  `json:"requests"`
+}
+
+func (p *Plugin) tokenModels(group string, since time.Time) ([]*tokenModel, error) {
+	rows, err := p.DB.Query(`SELECT model_name,sum(prompt_tokens),sum(completion_tokens),sum(reasoning_tokens),count(*)
+		FROM nyabot_token_usage WHERE session_id=? AND timestamp>=? GROUP BY model_name`, group, storage.Stamp(since))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := p.modelNames()
+	merged := map[string]*tokenModel{}
+	result := []*tokenModel{}
+	for rows.Next() {
+		var row tokenModel
+		if err := rows.Scan(&row.Model, &row.Prompt, &row.Completion, &row.Reasoning, &row.Requests); err != nil {
+			return nil, err
+		}
+		key := modelKey(row.Model)
+		item := merged[key]
+		if item == nil {
+			item = &tokenModel{Model: cmp.Or(names[key], row.Model)}
+			merged[key] = item
+			result = append(result, item)
+		}
+		item.Prompt += row.Prompt
+		item.Completion += row.Completion
+		item.Reasoning += row.Reasoning
+		item.Requests += row.Requests
+	}
+	slices.SortStableFunc(result, func(a, b *tokenModel) int { return cmp.Compare(b.Prompt+b.Completion, a.Prompt+a.Completion) })
+	return result, rows.Err()
+}
+
 func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 	now := time.Now()
 	id := r.PathValue("id")
+	const intError = "Input should be a valid integer, unable to parse string as an integer"
+	if strings.HasPrefix(path, "groups/") {
+		number, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return invalidParameter("path", "group_id", id, "int_parsing", intError)
+		}
+		id = strconv.FormatInt(number, 10)
+	}
+	query := r.URL.Query()
 	if path == "groups/{id}/tokens" {
 		hours := 24
-		if arg := r.URL.Query().Get("hours"); arg != "" {
+		if query.Has("hours") {
+			arg := query.Get("hours")
 			var err error
 			hours, err = strconv.Atoi(arg)
 			if err != nil {
-				log.Print(err)
-				return nil, 422, nil
+				return invalidParameter("query", "hours", arg, "int_parsing", intError)
 			}
 		}
 		if hours != 24 && hours != 168 && hours != 720 {
-			return nil, 400, nil
+			return map[string]string{"detail": "hours 只能是 (24, 168, 720)"}, 400, nil
 		}
-		rows, err := p.records(`SELECT model_name AS model,sum(prompt_tokens) AS prompt,
-			sum(completion_tokens) AS completion,sum(reasoning_tokens) AS reasoning,count(*) AS requests
-			FROM nyabot_token_usage WHERE session_id=? AND timestamp>=? GROUP BY model_name`, id,
-			storage.Stamp(now.Add(-time.Duration(hours)*time.Hour)))
-		return map[string]any{"hours": hours, "models": rows}, 200, err
+		models, err := p.tokenModels(id, now.Add(-time.Duration(hours)*time.Hour))
+		return map[string]any{"hours": hours, "models": models}, 200, err
 	}
 	if path == "digest" {
-		day := r.URL.Query().Get("day")
-		if _, err := time.Parse(time.DateOnly, day); err != nil {
-			log.Print(err)
-			return nil, 422, nil
+		if !query.Has("day") {
+			return invalidParameter("query", "day", nil, "missing", "Field required")
+		}
+		day := query.Get("day")
+		if parsed, err := time.Parse(time.DateOnly, day); err != nil || parsed.Year() == 0 {
+			return invalidParameter("query", "day", day, "date_from_datetime_parsing", "Input should be a valid date or datetime")
 		}
 		out := map[string]any{}
 		for key, sql := range map[string]string{
@@ -163,20 +222,25 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 	p.mu.RUnlock()
 	if path == "groups/{id}" {
 		if s == nil {
-			return nil, 404, nil
+			return map[string]string{"detail": "这个群没有启用 autochat"}, 404, nil
 		}
 		data, err := p.detail(s)
 		return data, 200, err
 	}
-	names := p.groupNames(path == "activity")
+	var names map[string]any
+	if path == "activity" {
+		names = p.groupNames(true)
+	}
 	cards := []map[string]any{}
 	roles := []map[string]any{}
 	seen := map[string]bool{}
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
 	for _, group := range groups {
 		state := group.Snapshot()
-		card := group.Overview()
-		if path == "activity" {
+		var card map[string]any
+		if path == "overview" {
+			card = group.Overview()
+		} else {
 			buckets := [48]int{}
 			rows, err := p.records(`SELECT CAST(substr(time,12,2) AS INT)*2+CAST(substr(time,15,2) AS INT)/30 AS bucket,
 				count(*) AS n FROM nyabot_global_messages WHERE session_id=? AND time>=? GROUP BY bucket`, group.ID, storage.Stamp(day))
@@ -189,8 +253,8 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 				buckets[row["bucket"].(int64)] = n
 				count += n
 			}
-			spoke, err := p.records(`SELECT cast(time AS text) AS t FROM nyabot_global_messages
-				WHERE session_id=? AND user_name=? AND time>=? ORDER BY time`, group.ID, group.Role.Name, storage.Stamp(day))
+			spoke, err := p.records(`SELECT cast(m.time AS text) AS t FROM nyabot_global_messages m
+				WHERE m.session_id=? AND m.user_name=? AND m.user_name<>'' AND m.time>=? AND `+storage.SpeechFilter+` ORDER BY m.time`, group.ID, group.Role.Name, storage.Stamp(day))
 			if err != nil {
 				return nil, 500, err
 			}
@@ -213,25 +277,31 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 		if err != nil {
 			return nil, 500, err
 		}
-		current := status.Current()
-		role := map[string]any{"name": group.Role.Name, "preset": state.Preset, "mode": current.Get("mode").Value(),
-			"doing": current.Get("doing").Str, "sleep": current.Get("sleep").Bool(), "source": current.Get("source").Str, "calls": p.Timeline.CallCount(state.Preset)}
+		role := map[string]any{"name": group.Role.Name, "preset": state.Preset}
+		var until any
 		if !status.Until.IsZero() {
-			role["until_ms"] = status.Until.UnixMilli()
+			until = status.Until.UnixMilli()
 		}
-		role["since_ms"] = isoMillis(current.Get("start").Str)
 		nights := []map[string]any{}
 		for _, night := range status.Nights.Array() {
 			nights = append(nights, map[string]any{"sleep_ms": isoMillis(night.Get("sleep").Str), "wake_ms": isoMillis(night.Get("wake").Str)})
 		}
-		role["last_night"] = nil
-		if len(nights) > 0 {
-			role["last_night"] = nights[len(nights)-1]
-		}
-		if !current.Exists() {
-			role = map[string]any{"name": group.Role.Name, "preset": state.Preset, "mode": nil}
-		}
-		if path == "activity" {
+		if path == "overview" {
+			current := status.Current()
+			role["mode"] = current.Get("mode").Value()
+			if current.Exists() {
+				role["doing"] = current.Get("doing").Str
+				role["sleep"] = current.Get("sleep").Bool()
+				role["source"] = current.Get("source").Str
+				role["since_ms"] = isoMillis(current.Get("start").Str)
+				role["until_ms"] = until
+				role["calls"] = p.Timeline.CallCount(state.Preset)
+				role["last_night"] = nil
+				if len(nights) > 0 {
+					role["last_night"] = nights[len(nights)-1]
+				}
+			}
+		} else {
 			life, err := p.records(`SELECT text,cast(last_digest AS text) AS last_digest,pending_facts FROM nyabot_persona_life WHERE preset=?`, state.Preset)
 			if err != nil {
 				return nil, 500, err
@@ -244,7 +314,7 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 			segments := status.Timeline.Array()
 			timeline := []map[string]any{}
 			for i, seg := range segments {
-				end := role["until_ms"]
+				end := until
 				if i+1 < len(segments) {
 					end = isoMillis(segments[i+1].Get("start").Str)
 				}
@@ -259,7 +329,12 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 			}
 			role["diary"] = entries
 			role["nights"] = nights
-			role["diary_until"] = status.DiaryUntil
+			if status.Timeline.Exists() {
+				role["diary_until"] = nil
+				if status.DiaryUntil != "" {
+					role["diary_until"] = status.DiaryUntil
+				}
+			}
 		}
 		roles = append(roles, role)
 	}
@@ -293,31 +368,29 @@ func isoMillis(stamp string) any {
 
 func (p *Plugin) detail(s *chat.Session) (map[string]any, error) {
 	state := s.Snapshot()
-	batch, err := storage.History(p.DB, s.ID, time.Now(), 20)
-	if err != nil {
-		return nil, err
-	}
+	now := time.Now()
+	batch := s.RecentMessages()
 	list := []map[string]any{}
 	for _, m := range batch {
 		list = append(list, map[string]any{"time_ms": m.Time.UnixMilli(), "user_name": m.Name, "content": m.Content, "self": m.Name == s.Role.Name})
 	}
-	affinity, err := p.records(`SELECT user_id,coalesce((SELECT user_name FROM nyabot_global_messages AS m
-		WHERE m.session_id=u.session_id AND m.user_id=u.user_id ORDER BY time DESC LIMIT 1),user_id) AS name,
-		round(affinity) AS affinity,interaction_count AS interactions,unixepoch(last_interaction_at,'utc')*1000 AS last_ms
-		FROM nyabot_user_profiles AS u WHERE session_id=? ORDER BY affinity DESC LIMIT 5`, s.ID)
+	affinity, err := p.affinityTop(s.ID, now)
 	if err != nil {
 		return nil, err
 	}
-	threads, err := p.records(`SELECT kind,user_name AS who,content,due,unixepoch(ask_from,'utc')*1000 AS ask_from_ms,
-		unixepoch(forget_at,'utc')*1000 AS forget_at_ms FROM nyabot_threads WHERE session_id=? AND forget_at>?`, s.ID, storage.Stamp(time.Now()))
+	threads, err := p.records(`SELECT kind,user_name AS who,content,due,cast(ask_from AS text) AS ask_from_ms,
+		cast(forget_at AS text) AS forget_at_ms FROM nyabot_threads WHERE session_id=? AND forget_at>? ORDER BY ask_from,id`, s.ID, storage.Stamp(now))
 	if err != nil {
 		return nil, err
 	}
 	for _, row := range threads {
 		row["kind"] = memory.Kinds[row["kind"].(string)]
+		row["ask_from_ms"] = isoMillis(row["ask_from_ms"].(string))
+		row["forget_at_ms"] = isoMillis(row["forget_at_ms"].(string))
 	}
-	var journal, until, notes, episodes string
-	err = p.DB.QueryRow(`SELECT coalesce(g.journal,'[]'),coalesce(g.digested_until,''),
+	var journal, notes, episodes string
+	var until *string
+	err = p.DB.QueryRow(`SELECT coalesce(g.journal,'[]'),nullif(cast(g.digested_until as text),''),
 		coalesce(s.notes_summarized_until,''),coalesce(s.episodes_until,'') FROM nyabot_sessions s
 		LEFT JOIN nyabot_persona_group g ON g.session_id=s.id AND g.preset=s.preset WHERE s.id=?`, s.ID).
 		Scan(&journal, &until, &notes, &episodes)
@@ -327,4 +400,37 @@ func (p *Plugin) detail(s *chat.Session) (map[string]any, error) {
 	return map[string]any{"id": s.ID, "group_name": p.groupNames(false)[s.ID], "summary": state.Summary, "messages": list, "threads": threads,
 		"affinity": affinity, "persona_group": state.Layer, "journal": json.RawMessage(journal), "notes": state.Notes,
 		"digested_until": until, "notes_until_ms": isoMillis(notes), "episodes_until_ms": isoMillis(episodes)}, nil
+}
+
+func (p *Plugin) affinityTop(group string, now time.Time) ([]map[string]any, error) {
+	profiles, err := p.records(`SELECT user_id, affinity, cast(affinity_updated_at AS text) AS updated,
+		interaction_count AS interactions, cast(last_interaction_at AS text) AS last
+		FROM nyabot_user_profiles WHERE session_id=? ORDER BY id`, group)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range profiles {
+		updated, err := storage.ParseTime(row["updated"].(string))
+		if err != nil {
+			return nil, err
+		}
+		row["affinity"] = chat.SettledAffinity(row["affinity"].(float64), updated, now)
+		delete(row, "updated")
+	}
+	slices.SortStableFunc(profiles, func(a, b map[string]any) int { return cmp.Compare(b["affinity"].(float64), a["affinity"].(float64)) })
+	profiles = profiles[:min(5, len(profiles))]
+	for _, row := range profiles {
+		id := row["user_id"].(string)
+		var name string
+		err := p.DB.QueryRow(`SELECT user_name FROM nyabot_global_messages WHERE session_id=? AND user_id=? ORDER BY time DESC,id DESC LIMIT 1`, group, id).Scan(&name)
+		if err != nil && err != sql.ErrNoRows {
+			return nil, err
+		}
+		row["name"] = cmp.Or(name, id)
+		row["affinity"] = math.RoundToEven(row["affinity"].(float64))
+		last, _ := row["last"].(string)
+		row["last_ms"] = isoMillis(last)
+		delete(row, "last")
+	}
+	return profiles, nil
 }

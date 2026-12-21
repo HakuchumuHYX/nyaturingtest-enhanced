@@ -91,6 +91,11 @@ func Load() (*Settings, error) {
 	if int64(s.Background.ContextTokens) <= s.Background.MaxTokens {
 		return nil, fmt.Errorf("background.context_tokens 必须大于 max_tokens")
 	}
+	s.Search.URL = strings.TrimSpace(s.Search.URL)
+	s.Search.Key = strings.TrimSpace(s.Search.Key)
+	if s.Search.URL == "" {
+		return nil, fmt.Errorf("web_search.base_url 不能为空")
+	}
 	switch s.Image.Provider {
 	case "openai", "ark", "google":
 	default:
@@ -115,7 +120,10 @@ func Presets() map[string]Preset {
 		return result
 	}
 	for _, file := range files {
-		var p Preset
+		var p struct {
+			Preset
+			Seed *string `json:"seed"`
+		}
 		data, err := os.ReadFile(file)
 		if err == nil {
 			err = json.Unmarshal(data, &p)
@@ -124,11 +132,12 @@ func Presets() map[string]Preset {
 			log.Printf("预设 %s: %v", file, err)
 			continue
 		}
-		if p.Name == "" || p.AsOf == "" || p.Profile == nil || p.BottomLines == nil {
+		if p.Seed == nil || p.Name == "" || p.AsOf == "" || p.Profile == nil || p.BottomLines == nil {
 			log.Printf("预设 %s 缺少必填字段", file)
 			continue
 		}
-		result[filepath.Base(file)] = p
+		p.Preset.Seed = *p.Seed
+		result[filepath.Base(file)] = p.Preset
 	}
 	return result
 }

@@ -20,6 +20,7 @@ import (
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
@@ -32,6 +33,7 @@ type Index struct {
 	HTTP   *http.Client
 	Config *config.Settings
 	Group  string
+	Store  *webconsole.Store
 	mu     sync.Mutex
 	rows   []record
 }
@@ -94,13 +96,17 @@ func (index *Index) load() error {
 	return nil
 }
 
-func Embed(ctx context.Context, httpClient *http.Client, e config.Endpoint, texts []string, prefix string) ([][]float32, error) {
+func Embed(ctx context.Context, store *webconsole.Store, httpClient *http.Client, e config.Endpoint, texts []string, prefix string) (vectors [][]float32, err error) {
+	start := time.Now()
+	defer func() { store.Call("embedding", e.Model, "", start, err) }()
 	input := make([]string, len(texts))
 	for i, text := range texts {
 		input[i] = prefix + strings.ReplaceAll(text, "\n", " ")
 	}
 	e.URL = strings.TrimRight(e.URL, "/") + "/embeddings"
-	resp, err := external.Post(ctx, httpClient, e, map[string]any{"input": input, "model": e.Model, "encoding_format": "float"})
+	embeddingClient := *httpClient
+	embeddingClient.CheckRedirect = nil
+	resp, err := external.Post(ctx, &embeddingClient, e, map[string]any{"input": input, "model": e.Model, "encoding_format": "float"})
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +173,9 @@ type Rank struct {
 	Score float64
 }
 
-func Rerank(ctx context.Context, client *http.Client, endpoint config.Endpoint, query string, docs []string, task string, cutoff float64) ([]Rank, error) {
+func Rerank(ctx context.Context, store *webconsole.Store, client *http.Client, endpoint config.Endpoint, query string, docs []string, task string, cutoff float64) (ranks []Rank, err error) {
+	start := time.Now()
+	defer func() { store.Call("rerank", endpoint.Model, "", start, err) }()
 	body := map[string]any{"query": query, "documents": docs, "model": endpoint.Model, "top_n": len(docs), "return_documents": false}
 	if task != "" {
 		body["instruction"] = task
@@ -212,7 +220,7 @@ func (index *Index) rerank(ctx context.Context, items []match, queries []string,
 			if i == len(queries) {
 				cutoff = e.SummaryThreshold
 			}
-			result, err := Rerank(ctx, index.HTTP, e.Endpoint, q, docs, instruction, cutoff)
+			result, err := Rerank(ctx, index.Store, index.HTTP, e.Endpoint, q, docs, instruction, cutoff)
 			if err != nil {
 				log.Printf("重排请求失败: %v", err)
 			}
@@ -277,6 +285,7 @@ func (index *Index) Search(ctx context.Context, unread []messages.Message, summa
 	if err != nil {
 		return nil, nil, err
 	}
+	log.Printf("rag_search group=%s queries=%d matches=%d", index.Group, len(queries), len(items))
 	lines, refs := formatLines(items)
 	return lines, refs, nil
 }
@@ -323,7 +332,7 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 	if summary != "" && !slices.Contains(all, summary) {
 		all = append(all, summary)
 	}
-	vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, all, "Instruct: "+instruction+"\nQuery: ")
+	vectors, err := Embed(ctx, index.Store, index.HTTP, index.Config.Embedding, all, "Instruct: "+instruction+"\nQuery: ")
 	if err != nil {
 		return nil, RecallError{err}
 	}

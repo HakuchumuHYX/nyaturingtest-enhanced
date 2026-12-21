@@ -11,6 +11,9 @@ import (
 	"autochat/plugins/nyaturingtest/messages"
 )
 
+// m 是消息表别名。贴表情和戳一戳只记动作，表情包仍算发言。
+const SpeechFilter = `m.content NOT LIKE '[戳一戳: %' AND m.content NOT LIKE '[给%贴了表情:%'`
+
 type State struct {
 	Preset, Summary, Notes        string
 	Life, Layer                   string

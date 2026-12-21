@@ -19,6 +19,7 @@ import (
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 type Group struct {
@@ -497,7 +498,7 @@ func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.P
 		if query == "" {
 			continue
 		}
-		items, err := external.Search(ctx, t.HTTP, t.Search, query, q.Get("why").Str)
+		items, err := external.Search(ctx, t.Client.Store, "persona:"+preset, t.HTTP, t.Search, query, q.Get("why").Str)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -563,7 +564,7 @@ func (t *Timeline) writeGrowth(ctx context.Context, preset, key, prompt string) 
 		var result gjson.Result
 		result, err = t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompt)
 		if err != nil {
-			kind, _, _ := strings.Cut(err.Error(), ":")
+			kind := webconsole.ErrorKind(err)
 			if ctx.Err() != nil || (kind != "invalid_json" && kind != "length" && kind != "empty_content") {
 				return gjson.Result{}, err
 			}
@@ -573,7 +574,7 @@ func (t *Timeline) writeGrowth(ctx context.Context, preset, key, prompt string) 
 			err = fmt.Errorf("%s 输出无效", key)
 		}
 		if attempt == 0 {
-			log.Printf("成长结果无效，重试一次: %v", err)
+			t.Client.Store.Warningf("成长结果无效，重试一次: %v", err)
 		}
 	}
 	return gjson.Result{}, err
@@ -734,7 +735,7 @@ func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, 
 		if diaryDue && len(segments) > 0 {
 			stats.DiaryFailed = true
 			for _, city := range cities {
-				if line := external.WeatherOn(ctx, t.HTTP, places[city], date); line != "" {
+				if line := external.WeatherOn(ctx, t.Client.Store, t.HTTP, places[city], date); line != "" {
 					weather = append(weather, line)
 				}
 			}

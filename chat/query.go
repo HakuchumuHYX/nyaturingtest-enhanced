@@ -108,7 +108,7 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 		if err != nil {
 			return nil, err
 		}
-		level = settledAffinity(level, stamp, time.Now())
+		level = SettledAffinity(level, stamp, time.Now())
 	}
 	affinity := int(math.RoundToEven(level))
 	args := map[string]string{

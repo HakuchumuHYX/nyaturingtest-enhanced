@@ -2,7 +2,6 @@ package chat
 
 import (
 	"errors"
-	"log"
 	"maps"
 	"slices"
 	"time"
@@ -58,7 +57,7 @@ func (s *Session) correct(feedback gjson.Result, batch []messages.Message, refs 
 	sources := slices.Clone(batch)
 	s.spawn(func() {
 		if err := s.index.Correct(s.ctx, feedback, sources, s.Role.Name, refs, known); err != nil {
-			log.Printf("记忆更正失败: %v", err)
+			s.Store.Warningf("记忆更正失败: %v", err)
 		}
 	})
 }

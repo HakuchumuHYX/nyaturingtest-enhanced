@@ -27,19 +27,18 @@ import (
 var messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
 
 func (s *Session) decide(unread []messages.Message, now time.Time, state storage.State) (string, float64, time.Duration) {
-	count := 0
 	conversation, poke := false, false
 	for _, m := range unread {
 		if m.Name == s.Role.Name {
 			continue
 		}
-		count++
 		if m.Addresses(s.Role.Name, s.Role.Aliases) {
 			return "relevant", .3, 0
 		}
 		conversation = conversation || s.partners[m.User]
 		poke = poke || m.Poke && m.ToMe
 	}
+	count := unreadCount(unread, s.Role.Name)
 	if count == 0 {
 		return "", 0, 0
 	}
@@ -99,7 +98,7 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 	fields["threads"] = threads.Items
 	lines, refs, err := s.index.Search(s.ctx, unread, state.Summary)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("记忆召回失败: %v", err)
 	} else {
 		fields["search_result"] = lines
 	}
@@ -164,15 +163,23 @@ func (s *Session) chatMessages(fields map[string]any, previous, unread []message
 	return inputs
 }
 
-func (s *Session) process(history, incoming []messages.Message, self int64) time.Duration {
-	state := s.Snapshot()
-	now := time.Now()
+func unreadCount(batch []messages.Message, bot string) int {
+	count := 0
+	for _, m := range batch {
+		if m.Name != bot {
+			count++
+		}
+	}
+	return count
+}
+
+func unreadStart(history []messages.Message, read time.Time) int {
 	start := len(history)
 	chars := 0
 	for start > 0 && len(history)-start < 60 {
 		m := history[start-1]
 		chars += utf8.RuneCountInString(m.Content)
-		if !m.Time.After(state.Read) || chars > 6000 && start < len(history) {
+		if !m.Time.After(read) || chars > 6000 && start < len(history) {
 			break
 		}
 		start--
@@ -181,13 +188,20 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	for start > 0 && start < len(history) && history[start-1].Time.UnixMicro() == history[start].Time.UnixMicro() {
 		start--
 	}
+	return start
+}
+
+func (s *Session) process(history, incoming []messages.Message, self int64) time.Duration {
+	state := s.Snapshot()
+	now := time.Now()
+	start := unreadStart(history, state.Read)
 	unread := history[start:]
 	if len(unread) == 0 {
 		return 0
 	}
 	status, err := persona.Load(s.DB, state.Preset)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("读取人设状态失败: %v", err)
 		return 0
 	}
 	current := status.Current()
@@ -214,7 +228,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		var calls []messages.Message
 		skipped, calls, err = storage.Missed(s.ctx, s.DB, s.ID, after, before, state.Read)
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("读取未看消息失败: %v", err)
 			return 0
 		}
 		unread = slices.Concat(calls, unread)
@@ -233,13 +247,13 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if skipped > 0 {
 		missed, err = s.missedEpisodes(after)
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("读取爬楼进度失败: %v", err)
 			return 0
 		}
 	}
 	if !glancing && skipped > 0 {
 		if err := s.climb(self, after, before, previousLook); err != nil {
-			log.Print(err)
+			s.Store.Warningf("爬楼失败: %v", err)
 			return 0
 		}
 		state = s.Snapshot()
@@ -269,9 +283,10 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	s.refreshMessages(nil, unread, -1)
 	valid, err := s.apply(unread, feedback, false, glancing)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("保存看群状态失败: %v", err)
 		return 0
 	}
+	selfShare := share(history, s.Role.Name, now)
 	speak := trigger == "relevant"
 	var willing any
 	focus := -1
@@ -284,7 +299,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		if focus >= 0 && unread[focus].Name == s.Role.Name {
 			focus = -1
 		}
-		if trigger == "rhythm" && share(history, s.Role.Name, now) >= .1 {
+		if trigger == "rhythm" && selfShare >= .1 {
 			speak = false
 		}
 	} else {
@@ -294,13 +309,18 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	muted := time.Now().Before(s.mutedUntil)
 	speak = speak && !muted
 	s.mu.Unlock()
+	actions := s.resolveActions(self, unread, feedback)
+	var focusText string
+	if focus >= 0 {
+		focusText = unread[focus].Name + ": " + prompts.Prefix(unread[focus].Content, 100)
+	}
+	count := unreadCount(unread, s.Role.Name)
 	s.Store.Record(`INSERT INTO autochat_looks(created_at_ms,group_id,trigger,unread,willing,threshold,self_share,
-		muted,speak,focus,react,poke) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, now.UnixMilli(), s.ID, trigger, len(unread),
-		willing, threshold, share(history, s.Role.Name, now), muted, speak,
-		feedback.Get("focus").Value(), feedback.Get("react.emoji").Str, feedback.Get("poke").String())
-	log.Printf("speak_decision group=%s trigger=%s speak=%v", s.ID, trigger, speak)
+		muted,speak,focus,react,poke) VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''))`,
+		time.Now().UnixMilli(), s.ID, trigger, count, willing, threshold, selfShare, muted, speak, focusText, actions.react, actions.poke)
+	log.Printf("speak_decision group=%s trigger=%s unread=%d willing=%v threshold=%.2f self_share=%.2f muted=%v speak=%v", s.ID, trigger, count, willing, threshold, selfShare, muted, speak)
 	if !speak {
-		s.actions(self, unread, feedback)
+		s.actions(self, actions)
 		return 0
 	}
 	state = s.Snapshot()
@@ -327,7 +347,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if feedback.Get("need_history").Bool() {
 		older, err := storage.History(s.DB, s.ID, history[max(0, start-20)].Time, 20)
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("读取聊天历史失败: %v", err)
 			return 0
 		}
 		var lines []string
@@ -343,7 +363,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		if focus >= 0 {
 			question = strings.TrimSpace(messageMarker.ReplaceAllString(unread[focus].Content, ""))
 		}
-		lines, err := external.Search(s.ctx, s.HTTP, s.Settings.Search, query, question)
+		lines, err := external.Search(s.ctx, s.Store, s.ID, s.HTTP, s.Settings.Search, query, question)
 		if err != nil {
 			log.Print(err)
 		} else {
@@ -363,19 +383,19 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		fields["photo_ready"] = time.Now().After(s.photoReady)
 		fields["album"], album, err = s.Images.Album(s.ctx, state.Preset, queries)
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("读取相册失败: %v", err)
 		}
 	}
 	status, err = s.statusFields(fields, state.Preset, previousLook)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("刷新人设失败: %v", err)
 		return 0
 	}
 	fields["diary"] = status.ChatDiary(threads.Since)
-	fields["weather"] = external.Weather(s.ctx, s.HTTP, status.Current())
+	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
 	if feed := status.RecentFeed(); len(feed) > 0 && len(queries) > 0 {
 		e := s.Settings.Rerank
-		ranks, err := memory.Rerank(s.ctx, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)
+		ranks, err := memory.Rerank(s.ctx, s.Store, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)
 		if err != nil {
 			log.Printf("动态重排失败: %v", err)
 		}
@@ -389,7 +409,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	inputs := s.chatMessages(fields, history[:start], unread, focus)
 	prompt, err := prompts.Dynamic(prompts.Chat, keys, fields, args)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("生成聊天提示失败: %v", err)
 		return 0
 	}
 	answer, err := s.Chat.Generate(s.ctx, s.ID, prompts.ChatSystemPrompt, prompt, inputs...)
@@ -399,7 +419,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if s.ctx.Err() != nil {
 		return 0
 	}
-	s.actions(self, unread, feedback)
+	s.actions(self, actions)
 	if err != nil || !answer.Get("reply").IsArray() || s.ctx.Err() != nil {
 		return 0
 	}
@@ -410,13 +430,13 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	s.partners = map[string]bool{}
 	if statusUpdate := answer.Get("status"); statusUpdate.IsObject() {
 		if err := s.Timeline.Apply(s.ctx, state.Preset, status, statusUpdate, "chat"); err != nil {
-			log.Print(err)
+			s.Store.Warningf("更新时间线失败: %v", err)
 		}
 	}
 	if answer.Get("threads.#").Int() > 0 {
 		err := storage.Write(s.DB, func(tx *sql.Tx) error { return threads.Close(tx, answer.Get("threads")) })
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("关闭事项失败: %v", err)
 		}
 	}
 	for i, m := range unread {
@@ -501,7 +521,7 @@ func (s *Session) photoProblem(err error) {
 		s.photoReady = time.Now().Add(10 * time.Minute)
 	}
 	if err := s.RecordAction(messages.Message{Name: s.Role.Name, Content: note, Notice: true, Time: time.Now()}); err != nil {
-		log.Print(err)
+		s.Store.Warningf("保存照片提示失败: %v", err)
 	}
 }
 
@@ -537,7 +557,7 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 			photoUsed = true
 			photo, err := s.preparePhoto(item, album)
 			if err != nil {
-				log.Printf("照片准备失败: %v", err)
+				s.Store.Warningf("照片准备失败: %v", err)
 				continue
 			}
 			outgoing = append(outgoing, part{media: photo})
@@ -546,7 +566,7 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 			stickerUsed = true
 			sticker, err := s.Images.Sticker(s.ctx, item.tag, item.want)
 			if err != nil {
-				log.Print(err)
+				s.Store.Warningf("检索表情包失败: %v", err)
 			} else if len(sticker.Data) > 0 {
 				outgoing = append(outgoing, part{media: sticker})
 			}
@@ -558,7 +578,7 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 		for j, p := range outgoing {
 			attempted, err := s.sendOne(self, p.text, target, p.media)
 			if err != nil {
-				log.Print(err)
+				s.Store.Warningf("发送消息失败: %v", err)
 			}
 			if !attempted {
 				for _, left := range outgoing[j:] {
@@ -625,7 +645,7 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 		}
 		content += mediaText(media)
 		if err := s.Images.Sent(s.ctx, s.ID, s.Snapshot().Preset, media); err != nil {
-			log.Print(err)
+			s.Store.Warningf("登记媒体失败: %v", err)
 		}
 	}
 	s.mu.Lock()

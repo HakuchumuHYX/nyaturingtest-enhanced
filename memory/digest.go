@@ -359,7 +359,7 @@ func (index *Index) fillTable(ctx context.Context, table string, filled *int) er
 		if len(ids) == 0 {
 			return nil
 		}
-		vectors, err := Embed(ctx, index.HTTP, index.Config.Embedding, texts, "")
+		vectors, err := Embed(ctx, index.Store, index.HTTP, index.Config.Embedding, texts, "")
 		if err != nil {
 			return err
 		}

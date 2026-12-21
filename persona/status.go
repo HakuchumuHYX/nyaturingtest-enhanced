@@ -262,12 +262,12 @@ func (t *Timeline) activity(ctx context.Context, preset, bot string, now time.Ti
 	var last string
 	var recent, earlier int
 	err := t.DB.QueryRowContext(ctx, `SELECT coalesce(max(m.time),''),
-   count(DISTINCT substr(m.time,1,16)) FILTER (WHERE m.time>=?),
-   count(DISTINCT substr(m.time,1,16)) FILTER (WHERE m.time<?)
-  FROM nyabot_global_messages m JOIN nyabot_sessions s ON s.id=m.session_id
-  JOIN nyabot_enabled_groups g ON g.group_id=s.id
-  WHERE s.preset=? AND m.user_name=? AND m.time>=?
-    AND m.content NOT LIKE '[戳一戳: %' AND m.content NOT LIKE '[给%贴了表情:%'`, storage.Stamp(now.Add(-30*time.Minute)), storage.Stamp(now.Add(-30*time.Minute)), preset, bot, storage.Stamp(now.Add(-time.Hour))).Scan(&last, &recent, &earlier)
+		count(DISTINCT substr(m.time,1,16)) FILTER (WHERE m.time>=?),
+		count(DISTINCT substr(m.time,1,16)) FILTER (WHERE m.time<?)
+		FROM nyabot_global_messages m JOIN nyabot_sessions s ON s.id=m.session_id
+		JOIN nyabot_enabled_groups g ON g.group_id=s.id
+		WHERE s.preset=? AND m.user_name=? AND m.time>=? AND `+storage.SpeechFilter,
+		storage.Stamp(now.Add(-30*time.Minute)), storage.Stamp(now.Add(-30*time.Minute)), preset, bot, storage.Stamp(now.Add(-time.Hour))).Scan(&last, &recent, &earlier)
 	if err != nil {
 		return "", err
 	}
@@ -340,7 +340,7 @@ func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []st
 				}
 			}
 			if err := t.Decide(t.Context, state, role, true); err != nil {
-				log.Print(err)
+				t.Client.Store.Warningf("时间线决策失败: %v", err)
 			}
 			if t.Context.Err() != nil {
 				return
@@ -402,11 +402,11 @@ func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.
 		source = "start"
 		args["task"] += "时间线还是空的：这次一定要写上ta现在在哪个城市（city、lat、lon），按人生线里ta住在哪。"
 	}
-	args["weather"] = cmp.Or(external.Weather(ctx, t.HTTP, status.Current()), "(不知道)")
+	args["weather"] = cmp.Or(external.Weather(ctx, t.Client.Store, t.HTTP, status.Current()), "(不知道)")
 	args["status_background"] = prompts.Render(prompts.StatusBackground, args)
 	result, err := t.Client.Generate(ctx, "status:"+state.Preset, prompts.JsonSystemPrompt, prompts.Render(template, args))
 	if err != nil {
-		log.Print(err)
+		t.Client.Store.Warningf("时间线决策失败: %v", err)
 	}
 	if source == "called" && (!result.Get("pick_up").Bool() || result.Get("mode").Str == "away") {
 		return nil
@@ -470,7 +470,7 @@ func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gj
 			return fmt.Errorf("无效状态 %s", source)
 		}
 		minutes = 10
-		log.Print("状态无效，10 分钟后重新安排")
+		t.Client.Store.Warningf("状态无效，10 分钟后重新安排")
 	} else {
 		segment := map[string]any{"start": start, "source": source, "doing": prompts.Prefix(doing, 40), "mode": mode,
 			"sleep": sleep, "city": city,

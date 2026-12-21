@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -26,7 +27,7 @@ import (
 )
 
 type Client struct {
-	last     atomic.Value
+	last     atomic.Pointer[webconsole.CallError]
 	Store    *webconsole.Store
 	db       *sql.DB
 	sdk      openai.Client
@@ -35,9 +36,19 @@ type Client struct {
 	resume   atomic.Int64
 }
 
+func (c *Client) failure(kind string, cause error) error {
+	failure := &webconsole.CallError{Kind: kind, Err: cause}
+	c.last.Store(failure)
+	return failure
+}
+
 func (c *Client) Status() map[string]any {
-	msg, _ := c.last.Load().(string)
-	kind, _, _ := strings.Cut(msg, ":")
+	var kind, msg string
+	if failure := c.last.Load(); failure != nil {
+		kind = failure.Kind
+		text := []rune(failure.Err.Error())
+		msg = string(text[:min(len(text), 300)])
+	}
 	return map[string]any{"name": c.name, "model": c.endpoint.Model, "last_error_message": msg,
 		"last_error_type": kind, "circuit_remaining_seconds": max(0, c.resume.Load()-time.Now().UnixMilli()) / 1000}
 }
@@ -65,7 +76,7 @@ func parse(text string) (gjson.Result, error) {
 	}
 	start, end := strings.IndexByte(text, '{'), strings.LastIndexByte(text, '}')
 	if start < 0 || end < start {
-		return gjson.Result{}, errors.New("invalid_json")
+		return gjson.Result{}, errors.New("未找到 JSON 对象")
 	}
 	text = text[start : end+1]
 	if !gjson.Valid(text) {
@@ -77,7 +88,7 @@ func parse(text string) (gjson.Result, error) {
 		})
 		repaired, err := jsonrepair.RepairJSON(text)
 		if err != nil {
-			return gjson.Result{}, fmt.Errorf("invalid_json: %w", err)
+			return gjson.Result{}, err
 		}
 		text = repaired
 	}
@@ -86,10 +97,10 @@ func parse(text string) (gjson.Result, error) {
 	decoder := json.NewDecoder(strings.NewReader(text))
 	decoder.UseNumber()
 	if err := decoder.Decode(&object); err != nil {
-		return gjson.Result{}, fmt.Errorf("invalid_json: %w", err)
+		return gjson.Result{}, err
 	}
 	if object == nil {
-		return gjson.Result{}, errors.New("invalid_json")
+		return gjson.Result{}, errors.New("未找到 JSON 对象")
 	}
 	normalized, err := json.Marshal(object)
 	if err != nil {
@@ -134,9 +145,6 @@ func (c *Client) Daily(ctx context.Context, session, system, prompt string) (gjs
 func (c *Client) generate(ctx context.Context, session, system, prompt string, daily bool, images ...Image) (result gjson.Result, err error) {
 	start := time.Now()
 	defer func() {
-		if err != nil {
-			c.last.Store(err.Error())
-		}
 		c.Store.Call(c.name, c.endpoint.Model, session, start, err)
 	}()
 	e := c.endpoint
@@ -166,8 +174,11 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 		req["reasoning_effort"] = e.Reasoning
 	}
 	for attempt := 1; attempt <= 3; attempt++ {
+		if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
 		if c.resume.Load() > time.Now().UnixMilli() {
-			return result, errors.New("circuit_open")
+			return result, c.failure("circuit_open", errors.New("provider circuit breaker is open"))
 		}
 		deadline, cancel := context.WithTimeout(ctx, e.Duration())
 		var response openai.ChatCompletion
@@ -180,19 +191,22 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 			}
 			var api *openai.Error
 			if errors.As(err, &api) {
+				failure := webconsole.HTTPError(api.StatusCode)
+				c.last.Store(failure)
 				if api.StatusCode == 429 {
 					c.resume.Store(time.Now().Add(30 * time.Second).UnixMilli())
-					return result, errors.New("rate_limit")
 				}
 				if api.StatusCode < 500 {
-					return result, fmt.Errorf("api_error: HTTP %d", api.StatusCode)
+					return result, failure
 				}
-				err = fmt.Errorf("server_error: HTTP %d", api.StatusCode)
+				err = failure
+			} else if webconsole.ErrorKind(err) == "network_error" || errors.Is(err, io.EOF) {
+				err = c.failure("network_error", err)
 			} else {
-				err = fmt.Errorf("network_error: %w", err)
+				return result, c.failure("invalid_response", err)
 			}
 		} else if len(response.Choices) == 0 {
-			return result, errors.New("empty_content")
+			return result, c.failure("invalid_response", errors.New("响应缺少 choices"))
 		} else {
 			choice := response.Choices[0]
 			u := response.Usage
@@ -207,30 +221,34 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 				usage.Reasoning = gjson.Get(u.RawJSON(), "reasoning_tokens").Int()
 			}
 			if saveErr := storage.RecordUsage(c.db, session, e.Model, usage); saveErr != nil {
-				log.Print(saveErr)
+				c.Store.Warningf("Token 写入失败: %v", saveErr)
+			}
+			if choice.FinishReason == "length" {
+				return result, c.failure("length", errors.New("finish_reason=length"))
 			}
 			if daily {
 				log.Printf("daily_usage prompt_tokens=%d completion_tokens=%d", usage.Prompt, usage.Completion)
 				if choice.FinishReason != "" && choice.FinishReason != "stop" {
-					return result, fmt.Errorf("群层请求未正常结束: %s", choice.FinishReason)
+					return result, c.failure("invalid_response", fmt.Errorf("群层请求未正常结束: %s", choice.FinishReason))
 				}
 				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
 				if !gjson.Valid(choice.Message.Content) || !gjson.Parse(choice.Message.Content).IsObject() {
-					return result, errors.New("群层输出不是完整 JSON 对象")
+					return result, &webconsole.CallError{Kind: "invalid_json", Err: errors.New("群层输出不是完整 JSON 对象")}
 				}
 				return gjson.Parse(choice.Message.Content), nil
 			}
-			if choice.FinishReason == "length" {
-				return result, errors.New("length")
-			}
 			if strings.TrimSpace(choice.Message.Content) != "" {
-				return parse(choice.Message.Content)
+				parsed, parseErr := parse(choice.Message.Content)
+				if parseErr != nil {
+					return result, &webconsole.CallError{Kind: "invalid_json", Err: parseErr}
+				}
+				return parsed, nil
 			}
-			err = errors.New("empty_content")
+			err = c.failure("empty_content", errors.New("模型返回空内容"))
 			delay = 200 * time.Millisecond
 		}
 		if attempt < 3 {
-			log.Printf("%s 第 %d 次请求失败: %v", c.name, attempt, err)
+			c.Store.Warningf("%s 第 %d 次请求失败: %v", c.name, attempt, err)
 			select {
 			case <-ctx.Done():
 				return result, ctx.Err()

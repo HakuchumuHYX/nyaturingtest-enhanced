@@ -84,7 +84,7 @@ func parseCommand(e *zero.Event) (cmd, rest, reply, target string) {
 func (p *Plugin) deleteStickers(self int64, group, id string) string {
 	original, err := p.Action(p.ctx, self, "get_msg", map[string]any{"message_id": id})
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("%v", err)
 		return "获取原消息失败"
 	}
 	if source := original.Get("group_id").String(); source != "" && source != group {
@@ -97,13 +97,13 @@ func (p *Plugin) deleteStickers(self int64, group, id string) string {
 		}
 		pic, _, err := p.Images.ReadPicture(p.ctx, seg.Get("data.url").Str, seg.Get("data.file_unique").String())
 		if err != nil {
-			log.Print(err)
+			p.Store.Warningf("%v", err)
 			failed++
 			continue
 		}
 		existed, err := p.Images.Block(pic.Digest)
 		if err != nil {
-			log.Print(err)
+			p.Store.Warningf("%v", err)
 			dbFailed++
 			continue
 		}
@@ -141,14 +141,14 @@ func (p *Plugin) deletePhoto(group, id string) string {
 	if !found {
 		m, _, err := storage.Original(p.DB, group, id)
 		if err != nil {
-			log.Print(err)
+			p.Store.Warningf("%v", err)
 			return "未能删除图片"
 		}
 		content = m.Content
 	}
 	removed, err := p.Images.DeletePhoto(group, content)
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("%v", err)
 		return "未能删除图片"
 	}
 	if removed {
@@ -211,7 +211,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			}
 			id, err := strconv.ParseInt(group, 10, 64)
 			if err != nil {
-				log.Print(err)
+				p.Store.Warningf("%v", err)
 				ctx.Send("群号必须是数字")
 				return
 			}
@@ -274,7 +274,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
 			m.ReactionID = raw.Get("message_id").String()
 			if err := s.Reaction(e.SelfID, m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
-				log.Print(err)
+				p.Store.Warningf("%v", err)
 			}
 			return
 		case "group_recall":
@@ -283,7 +283,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				content = "[一条消息被管理员撤回了]"
 			}
 			if err := s.Recall(raw.Get("message_id").String(), content); err != nil {
-				log.Print(err)
+				p.Store.Warningf("%v", err)
 			}
 			return
 		case "notify":
@@ -358,7 +358,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		}
 		if !m.Poke || m.Name == s.Role.Name {
 			if err := s.RecordAction(m); err != nil {
-				log.Print(err)
+				p.Store.Warningf("%v", err)
 			}
 			return
 		}
@@ -370,7 +370,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 	}
 	if m.Content != "" {
 		if err := s.Enqueue(m, e.SelfID); err != nil {
-			log.Print(err)
+			p.Store.Warningf("%v", err)
 		}
 	}
 }
@@ -419,7 +419,7 @@ func (p *Plugin) query(ctx *zero.Ctx, group, target string) {
 
 	page, err := s.Impression(target, name)
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("%v", err)
 		ctx.Send("大脑处理过载，记忆读取失败，请稍后再试。")
 		return
 	}
@@ -449,13 +449,16 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		return
 	}
 	state := s.Snapshot()
-	name, _ := p.groupNames(true)[group].(string)
-	name = cmp.Or(name, group)
+	info, err := p.Action(p.ctx, ctx.Event.SelfID, "get_group_info", map[string]any{"group_id": group})
+	if err != nil {
+		p.Store.Warningf("获取群名失败: %v", err)
+	}
+	name := cmp.Or(info.Get("group_name").Str, "群 "+group)
 	if cmd == "group_notes" {
 		var notes, date string
 		err := p.DB.QueryRow(`SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, group).Scan(&notes, &date)
 		if err != nil {
-			log.Print(err)
+			p.Store.Warningf("%v", err)
 			ctx.Send("读取群志失败")
 			return
 		}
@@ -467,12 +470,19 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		if err != nil {
 			p.Store.Warningf("群志整理时间无效: %v", err)
 		}
-		p.card(ctx, "notes", cards.Notes(name, notes, updated), "群志：\n"+notes)
+		fields, err := cards.Notes(name, notes, updated)
+		fallback := "群志：\n" + notes
+		if err != nil {
+			p.Store.Warningf("群志渲染失败: %v", err)
+			ctx.Send(message.Message{message.Text(fallback)})
+			return
+		}
+		p.card(ctx, "notes", fields, fallback)
 		return
 	}
 	status, err := persona.Load(p.DB, state.Preset)
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("%v", err)
 		ctx.Send("读取人设状态失败")
 		return
 	}
@@ -495,7 +505,7 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		calls := p.Timeline.CallCount(state.Preset)
 		fallback := "\n人设：" + cmp.Or(state.Preset, "未设（不说话）") + muted + "\n" +
 			status.StatusText(calls) + "\n本群：" + groupState + summary
-		if s.Role.Name == "" || !status.Timeline.Exists() {
+		if s.Role.Name == "" {
 			ctx.Send(message.Message{message.Text(fallback)})
 			return
 		}
@@ -520,7 +530,7 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		WHERE ((scope='life' AND key=?) OR (scope='group' AND key=?)) AND changes NOT IN ('','无')
 		ORDER BY date DESC,id DESC`, state.Preset, group+":"+state.Preset)
 	if err != nil {
-		log.Print(err)
+		p.Store.Warningf("%v", err)
 		ctx.Send("读取人设改动失败")
 		return
 	}
@@ -534,8 +544,14 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		history = append(history, cards.Change{Day: day, Scope: row["scope"].(string), Text: row["changes"].(string)})
 	}
 	_, diary := status.Lines()
-	fields, fallback := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.Layer, name, history, diary, time.Now())
-	p.card(ctx, "persona", fields, fmt.Sprintf("人设：%s（%s）\n\n%s", state.Preset, s.Role.Name, fallback))
+	fields, fallback, err := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.Layer, name, history, diary, time.Now())
+	fallback = fmt.Sprintf("人设：%s（%s）\n\n%s", state.Preset, s.Role.Name, fallback)
+	if err != nil {
+		p.Store.Warningf("人设卡渲染失败: %v", err)
+		ctx.Send(message.Message{message.Text(fallback)})
+		return
+	}
+	p.card(ctx, "persona", fields, fallback)
 }
 
 func modelKey(name string) string {
@@ -543,11 +559,16 @@ func modelKey(name string) string {
 	return cases.Fold().String(name[strings.LastIndexByte(name, '/')+1:])
 }
 
-func (p *Plugin) tokens(group string) (map[string][]cards.Usage, error) {
+func (p *Plugin) modelNames() map[string]string {
 	models := map[string]string{}
 	for _, name := range []string{p.Settings.Chat.Model, p.Settings.Feedback.Model, p.Settings.Background.Model} {
 		models[modelKey(name)] = name
 	}
+	return models
+}
+
+func (p *Plugin) tokens(group string) (map[string][]cards.Usage, error) {
+	models := p.modelNames()
 	now := time.Now()
 	result := map[string][]cards.Usage{}
 	for _, view := range []struct{ title, id, since string }{

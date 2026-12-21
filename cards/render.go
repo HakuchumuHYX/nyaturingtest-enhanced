@@ -189,7 +189,7 @@ var sinceDate = regexp.MustCompile(`（自\s*\d{4}-(\d\d)-(\d\d)）`)
 var dated = regexp.MustCompile(`(?s)^(\d\d)-(\d\d)\s*(.*)`)
 var datedBreak = regexp.MustCompile(`([。；])\s*(\d\d-\d\d)`)
 
-func recentEvents(lines []string) string {
+func recentEvents(lines []string) (string, error) {
 	var b strings.Builder
 	months := []string{"", "一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"}
 	var previous string
@@ -197,9 +197,10 @@ func recentEvents(lines []string) string {
 		year, month := "", ""
 		if m := eventDate.FindStringSubmatch(line); m != nil {
 			n, _ := strconv.Atoi(m[2])
-			if n > 0 && n < len(months) {
-				year, month, line = m[1], months[n], m[3]
+			if n == 0 || n >= len(months) {
+				return "", fmt.Errorf("群志月份无效: %d", n)
 			}
+			year, month, line = m[1], months[n], m[3]
 		}
 		if i == 0 || previous != year+month {
 			if i > 0 {
@@ -213,10 +214,10 @@ func recentEvents(lines []string) string {
 	if len(lines) > 0 {
 		b.WriteString("</ul></div>")
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-func Notes(name, text string, updated time.Time) map[string]string {
+func Notes(name, text string, updated time.Time) (map[string]string, error) {
 	date := ""
 	if !updated.IsZero() {
 		date = updated.Format("整理至 2006 年 1 月 2 日 15:04")
@@ -228,7 +229,11 @@ func Notes(name, text string, updated time.Time) map[string]string {
 		case s.empty():
 			b.WriteString(`<p class="empty">暂无</p>`)
 		case s.title == "近期":
-			b.WriteString(recentEvents(s.lines))
+			events, err := recentEvents(s.lines)
+			if err != nil {
+				return nil, err
+			}
+			b.WriteString(events)
 		case s.title == "称呼与梗":
 			b.WriteString(`<dl class="terms">`)
 			for _, line := range s.lines {
@@ -251,7 +256,7 @@ func Notes(name, text string, updated time.Time) map[string]string {
 		}
 		b.WriteString("</div></section>")
 	}
-	return map[string]string{"title": escape(name), "date": date, "sections": b.String()}
+	return map[string]string{"title": escape(name), "date": date, "sections": b.String()}, nil
 }
 
 type section struct {
@@ -371,7 +376,7 @@ func (c Change) label() string {
 	return "本群"
 }
 
-func Persona(name, since, life, group, groupName string, history []Change, diary []string, now time.Time) (map[string]string, string) {
+func Persona(name, since, life, group, groupName string, history []Change, diary []string, now time.Time) (map[string]string, string, error) {
 	recent := history[:min(4, len(history))]
 	diary = diary[max(0, len(diary)-3):]
 	fields := map[string]string{
@@ -394,17 +399,15 @@ func Persona(name, since, life, group, groupName string, history []Change, diary
 		}
 		fields["changes"] = b.String() + "</ul></div>"
 	}
-	fields["ruler"] = ruler(fields, history, now)
+	start, err := time.Parse("2006-01", since)
+	if err == nil {
+		fields["ruler"] = ruler(fields, history, start, now)
+	}
 	fallback := fmt.Sprintf("[人生线]\n%s\n\n[最近的日记]\n%s\n\n[在这个群]\n%s\n\n[最近的改动]\n%s", life, cmp.Or(strings.Join(diary, "\n"), "还没有"), cmp.Or(group, "还没整理过（每天 03:30 整理）"), cmp.Or(strings.Join(lines, "\n"), "无"))
-	return fields, fallback
+	return fields, fallback, err
 }
 
-func ruler(values map[string]string, history []Change, now time.Time) string {
-	start, err := time.Parse("2006-01", values["since"])
-	if err != nil {
-		log.Print(err)
-		return ""
-	}
+func ruler(values map[string]string, history []Change, start, now time.Time) string {
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	months := 12*(now.Year()-start.Year()) + int(now.Month()-start.Month()) + 1
 	values["since"] = fmt.Sprintf("从 %d 年 %d 月出发，现在是第 %d 个月", start.Year(), start.Month(), months)

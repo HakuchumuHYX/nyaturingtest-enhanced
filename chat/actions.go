@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"database/sql"
 	"fmt"
-	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,7 +26,7 @@ func (s *Session) facesPrompt(self int64) string {
 	}
 	data, err := s.Action(s.ctx, self, "fetch_sys_faces", nil)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("%v", err)
 		return ""
 	}
 	var small, big, emoji []string
@@ -96,17 +95,17 @@ func (s *Session) MemberName(self int64, id string, known bool) string {
 			return name
 		}
 		if err != nil && err != sql.ErrNoRows {
-			log.Print(err)
+			s.Store.Warningf("%v", err)
 		}
 	}
 	uid, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("%v", err)
 		return ""
 	}
 	info, err := s.Action(s.ctx, self, "get_group_member_info", map[string]any{"group_id": s.ID, "user_id": uid})
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("%v", err)
 		return ""
 	}
 	return messages.DistinctName(cmp.Or(info.Get("card").Str, info.Get("nickname").Str, id), id, s.Role.Name)
@@ -129,12 +128,12 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 		var err error
 		stored, _, err = storage.Original(s.DB, s.ID, id)
 		if err != nil {
-			log.Print(err)
+			s.Store.Warningf("%v", err)
 		}
 	}
 	source, err := s.Action(s.ctx, self, "get_msg", map[string]any{"message_id": id})
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("%v", err)
 		return stored
 	}
 	if group := source.Get("group_id").String(); group != "" && group != s.ID {
@@ -269,36 +268,56 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 	return nil
 }
 
-func (s *Session) actions(self int64, batch []messages.Message, feedback gjson.Result) {
+type turnActions struct {
+	messageID, pokeID    int64
+	emojiID, react, poke string
+}
+
+// 决策时解析一次目标，发送时再检查会话和禁言。
+func (s *Session) resolveActions(self int64, batch []messages.Message, feedback gjson.Result) turnActions {
+	var actions turnActions
 	if i := messageIndex(feedback.Get("react.index"), batch); i >= 0 {
 		m := batch[i]
 		name := strings.TrimPrefix(strings.Trim(feedback.Get("react.emoji").Str, "[]/ "), "表情:")
+		name = strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "️", "")
 		s.faces.Lock()
-		emoji := s.faceIDs[strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "️", "")]
+		emoji := s.faceIDs[name]
+		canonical := cmp.Or(s.faceNames[emoji], name)
 		s.faces.Unlock()
-		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name && s.canSend() {
+		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name {
 			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.PlatformID()), 10, 64)
 			if err == nil && id != 0 {
-				_, err = s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": id, "emoji_id": emoji, "set": true})
-			}
-			if err != nil {
-				log.Print(err)
+				actions.messageID, actions.emojiID, actions.react = id, emoji, canonical
 			}
 		}
 	}
-	if target := strings.TrimSpace(feedback.Get("poke").String()); target != "" && target != messages.GroupBot && target != fmt.Sprint(self) && s.canSend() {
-		for _, m := range batch {
-			if m.User != target && m.Mentions[target] == "" {
-				continue
-			}
-			id, err := strconv.ParseInt(target, 10, 64)
-			if err == nil {
-				_, err = s.Action(s.ctx, self, "group_poke", map[string]any{"group_id": s.ID, "user_id": id})
-			}
-			if err != nil {
-				log.Print(err)
-			}
+	target := strings.TrimSpace(feedback.Get("poke").String())
+	id, err := strconv.ParseInt(target, 10, 64)
+	if err != nil || id <= 0 || id == self || target == messages.GroupBot {
+		return actions
+	}
+	for _, m := range batch {
+		if m.User == target {
+			actions.pokeID, actions.poke = id, m.Name
 			break
+		}
+		if name := m.Mentions[target]; name != "" {
+			actions.pokeID, actions.poke = id, name
+			break
+		}
+	}
+	return actions
+}
+
+func (s *Session) actions(self int64, a turnActions) {
+	if a.messageID != 0 && s.canSend() {
+		if _, err := s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": a.messageID, "emoji_id": a.emojiID, "set": true}); err != nil {
+			s.Store.Warningf("贴表情失败: %v", err)
+		}
+	}
+	if a.pokeID != 0 && s.canSend() {
+		if _, err := s.Action(s.ctx, self, "group_poke", map[string]any{"group_id": s.ID, "user_id": a.pokeID}); err != nil {
+			s.Store.Warningf("戳一戳失败: %v", err)
 		}
 	}
 }

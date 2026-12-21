@@ -3,6 +3,7 @@ package chat
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -17,7 +18,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-func (s *Session) initiate(now time.Time) error {
+func (s *Session) initiate(now time.Time) (err error) {
 	minute := now.Hour()*60 + now.Minute()
 	rest, _ := prompts.RestDay(now)
 	if minute < 600 || minute >= 1380 || !rest && (minute < 720 || minute >= 810 && minute < 1110) {
@@ -47,6 +48,13 @@ func (s *Session) initiate(now time.Time) error {
 	}
 	s.attempts++
 	s.lastAttempt = now
+	outcome := "skipped"
+	defer func() {
+		if err != nil {
+			outcome = "failed"
+		}
+		log.Printf("initiative group=%s outcome=%s", s.ID, outcome)
+	}()
 	recent := history[max(0, len(history)-20):]
 	fields := s.inputs(state, recent, nil, now)
 	fields["today"], _ = status.Lines()
@@ -57,7 +65,7 @@ func (s *Session) initiate(now time.Time) error {
 	}
 	fields["now"] = status.DescribeNow(lastLook)
 	fields["plan"] = status.Plan
-	fields["weather"] = external.Weather(s.ctx, s.HTTP, status.Current())
+	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
 	fields["feed"] = status.RecentFeed()
 	fields["silence_minutes"] = int(now.Sub(last.Time).Minutes())
 	threads, err := memory.OpenThreads(s.DB, s.ID, nil, false)
@@ -144,6 +152,7 @@ func (s *Session) initiate(now time.Time) error {
 	if !s.Snapshot().Spoke.After(state.Spoke) {
 		return nil
 	}
+	outcome = "sent"
 	closed := result.Get("threads")
 	s.partners = map[string]bool{}
 	for _, m := range recent {

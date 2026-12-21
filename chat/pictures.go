@@ -3,7 +3,6 @@ package chat
 import (
 	"cmp"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 
@@ -46,7 +45,7 @@ func (s *Session) describe(m messages.Message) {
 		}
 		if pic.Sticker && !pic.Quoted {
 			if err := s.Images.NoteSeen(image.Digest); err != nil {
-				log.Print(err)
+				s.Store.Warningf("%v", err)
 			}
 		}
 		if s.Role.Name == "" {
@@ -73,7 +72,7 @@ func (s *Session) describe(m messages.Message) {
 		if keep != nil && s.ctx.Err() == nil {
 			s.spawn(func() {
 				if err := s.Images.Collect(s.ctx, s.ID, image, *keep, pic.Quoted); err != nil {
-					log.Print(err)
+					s.Store.Warningf("%v", err)
 				}
 			})
 		}
@@ -119,7 +118,7 @@ func (s *Session) fillPicture(m messages.Message, pic messages.Picture, text str
 			item.ReplacePicture(pic, text)
 			if j == 0 {
 				if err := storage.SaveMessage(s.DB, s.ID, item.WithoutMarkers()); err != nil {
-					log.Print(err)
+					s.Store.Warningf("%v", err)
 				}
 			}
 			return

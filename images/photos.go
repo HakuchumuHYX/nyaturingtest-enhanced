@@ -26,6 +26,7 @@ import (
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 var Blocked = errors.New("生图被拒绝")
@@ -40,7 +41,37 @@ type Media struct {
 
 var generationSlots = make(chan struct{}, 2)
 
-func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) ([]byte, error) {
+// OpenAI SDK 用方括号编码数组和嵌套对象，省略空字段。
+func writeField(writer *multipart.Writer, key string, value any) error {
+	switch v := value.(type) {
+	case map[string]any:
+		for name, item := range v {
+			if err := writeField(writer, key+"["+name+"]", item); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if err := writeField(writer, key+"[]", item); err != nil {
+				return err
+			}
+		}
+	default:
+		if v != nil && v != "" {
+			return writer.WriteField(key, fmt.Sprint(v))
+		}
+	}
+	return nil
+}
+
+func (l *Library) generate(ctx context.Context, group, prompt string, portrait []byte) (image []byte, err error) {
+	start := time.Now()
+	defer func() {
+		if errors.Is(err, Blocked) {
+			err = &webconsole.CallError{Kind: "blocked", Err: err}
+		}
+		l.Model.Store.Call("image", l.Settings.Image.Model, group, start, err)
+	}()
 	select {
 	case generationSlots <- struct{}{}:
 		defer func() { <-generationSlots }()
@@ -67,9 +98,14 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 		if e.AspectRatio != "" {
 			imageConfig["aspectRatio"] = e.AspectRatio
 		}
-		if extra, ok := options["imageConfig"].(map[string]any); ok {
+		if raw := options["imageConfig"]; raw != nil {
+			extra, ok := raw.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("imageConfig 必须是对象")
+			}
 			maps.Copy(imageConfig, extra)
 		}
+		delete(options, "imageConfig")
 		if len(imageConfig) > 0 {
 			options["imageConfig"] = imageConfig
 		}
@@ -90,7 +126,7 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 			url += "/images/edits"
 			writer := multipart.NewWriter(&buf)
 			for k, v := range body {
-				if err := writer.WriteField(k, fmt.Sprint(v)); err != nil {
+				if err := writeField(writer, k, v); err != nil {
 					return nil, err
 				}
 			}
@@ -136,16 +172,31 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 400 {
+		if e.Provider == "google" {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			if err != nil {
+				return nil, errors.Join(Blocked, err)
+			}
+			if reason := gjson.GetBytes(raw, "error.message").Str; reason != "" {
+				return nil, fmt.Errorf("%w: %s", Blocked, prompts.Prefix(reason, 200))
+			}
+		}
 		return nil, Blocked
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("生图 HTTP %d", resp.StatusCode)
+		return nil, webconsole.HTTPError(resp.StatusCode)
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
 	}
+	if !gjson.ValidBytes(raw) {
+		return nil, errors.New("生图返回非法 JSON")
+	}
 	result := gjson.ParseBytes(raw)
+	if !result.IsObject() {
+		return nil, errors.New("生图响应不是对象")
+	}
 	if e.Provider == "google" {
 		for _, candidate := range result.Get("candidates").Array() {
 			for _, part := range candidate.Get("content.parts").Array() {
@@ -156,14 +207,37 @@ func (l *Library) generate(ctx context.Context, prompt string, portrait []byte) 
 				}
 			}
 		}
-		return nil, Blocked
+		reason := result.Get("promptFeedback.blockReason").Str
+		finish := result.Get(`candidates.#(finishReason).finishReason`).Str
+		return nil, fmt.Errorf("%w: blockReason=%s finishReason=%s", Blocked, prompts.Prefix(reason, 100), prompts.Prefix(finish, 100))
 	}
 	if text := result.Get("data.0.b64_json").Str; text != "" {
 		return base64.StdEncoding.DecodeString(text)
 	}
 	download, stop := context.WithTimeout(parent, e.Duration())
 	defer stop()
-	return l.Fetch(download, result.Get("data.0.url").Str)
+	address := result.Get("data.0.url").Str
+	if address == "" {
+		return nil, errors.New("生图返回缺少图片数据和地址")
+	}
+	// 生图下载与内联图片使用相同的大小策略，独立计算下载超时。
+	req, err = http.NewRequestWithContext(download, http.MethodGet, address, nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := l.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return nil, webconsole.HTTPError(res.StatusCode)
+	}
+	data, err := io.ReadAll(res.Body)
+	if err == nil && len(data) == 0 {
+		return nil, errors.New("生图下载为空")
+	}
+	return data, err
 }
 
 func (l *Library) Photo(ctx context.Context, group string, role config.Preset, kind, describe string) (Media, error) {
@@ -201,7 +275,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	if rewrite == "" {
 		return Media{}, errors.New("生图提示为空")
 	}
-	data, err := l.generate(ctx, rewrite, portrait)
+	data, err := l.generate(ctx, group, rewrite, portrait)
 	if err != nil {
 		return Media{}, err
 	}
@@ -217,7 +291,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	input := llm.Image{Label: "她自己拍的这张", URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg)}
 	caption, _, err := l.Describe(ctx, group, Picture{jpeg, input, "jpg", digest}, false)
 	if err != nil {
-		log.Printf("照片描述失败，使用拍摄需求: %v", err)
+		l.Model.Store.Warningf("照片描述失败，使用拍摄需求: %v", err)
 		caption = normalizeCaption(describe)
 	}
 	return Media{Data: jpeg, Caption: caption, Kind: kind, Request: describe, Digest: digest, Taken: now}, nil

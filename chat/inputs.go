@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
 	"math"
 	"slices"
 	"strconv"
@@ -65,7 +64,7 @@ func (s *Session) refreshGroupInfo() string {
 	s.mu.Unlock()
 	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": s.ID, "no_cache": true})
 	if err != nil {
-		log.Print(err)
+		s.Store.Warningf("%v", err)
 		info = ""
 	} else {
 		count := func(key string) string {
@@ -164,14 +163,14 @@ func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
 		err := s.DB.QueryRow(`SELECT summary,affinity,coalesce(last_interaction_at,''),cast(affinity_updated_at as text)
 			FROM nyabot_user_profiles WHERE session_id=? AND user_id=?`, s.ID, m.User).Scan(&summary, &affinity, &last, &updated)
 		if err != nil && err != sql.ErrNoRows {
-			log.Print(err)
+			s.Store.Warningf("%v", err)
 			continue
 		}
 		var days *int
 		if last != "" {
 			t, err := storage.ParseTime(last)
 			if err != nil {
-				log.Print(err)
+				s.Store.Warningf("%v", err)
 			} else {
 				days = new(int(calendarDay(now).Sub(calendarDay(t)).Hours() / 24))
 			}
@@ -179,9 +178,9 @@ func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
 		if affinity < 0 {
 			t, err := storage.ParseTime(updated)
 			if err != nil {
-				log.Print(err)
+				s.Store.Warningf("%v", err)
 			} else {
-				affinity = settledAffinity(affinity, t, now)
+				affinity = SettledAffinity(affinity, t, now)
 			}
 		}
 		result = append(result, profile{User: m.User, Name: names[m.User], Summary: summary, Affinity: new(int(math.RoundToEven(affinity))), Days: days})

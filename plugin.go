@@ -56,7 +56,11 @@ func Start(parent context.Context) (*Plugin, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	client := &http.Client{Transport: http.DefaultTransport.(*http.Transport).Clone()}
+	// 原版共享 httpx 客户端将重定向交给调用方处理。Embedding 使用独立的 SDK 默认策略。
+	client := &http.Client{
+		Transport:     http.DefaultTransport.(*http.Transport).Clone(),
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	store := webconsole.Open(cfg.ConsoleDB)
 	rt := &chat.Runtime{
 		Action:     action,
@@ -88,7 +92,7 @@ func Start(parent context.Context) (*Plugin, error) {
 	}
 	_, err = p.jobs.AddFunc("0 4 * * *", func() {
 		if err := storage.Backup(db, cfg.DataDir); err != nil {
-			log.Print(err)
+			p.Store.Warningf("定时备份失败: %v", err)
 		}
 	})
 	if err != nil {
@@ -103,20 +107,19 @@ func Start(parent context.Context) (*Plugin, error) {
 		return nil, err
 	}
 	if err := p.serve(); err != nil {
-		p.Close()
-		return nil, err
+		p.Store.Warningf("WebConsole API 启动失败: %v", err)
 	}
 	for spec, sticker := range map[string]bool{"15 3 * * *": true, "20 3 * * *": false} {
 		if _, err := p.jobs.AddFunc(spec, func() {
 			if err := p.Images.Prune(sticker); err != nil {
-				log.Print(err)
+				p.Store.Warningf("定时清理媒体失败: %v", err)
 			}
 		}); err != nil {
 			p.Close()
 			return nil, err
 		}
 	}
-	for spec, job := range map[string]func(){"0 3 * * *": pruneCache, "30 3 * * *": p.maintain} {
+	for spec, job := range map[string]func(){"0 3 * * *": p.pruneCache, "30 3 * * *": p.maintain} {
 		if _, err := p.jobs.AddFunc(spec, job); err != nil {
 			p.Close()
 			return nil, err
@@ -164,8 +167,8 @@ func (p *Plugin) tick() {
 	var decisions sync.WaitGroup
 	for _, s := range groups {
 		decisions.Go(func() {
-			if err := p.Timeline.Decide(p.ctx, s.Snapshot(), s.Role, false); err != nil {
-				log.Print(err)
+			if err := p.Timeline.Decide(p.ctx, s.Snapshot(), s.Role, false); err != nil && !errors.Is(err, context.Canceled) {
+				p.Store.Warningf("定时更新人设状态失败: %v", err)
 			}
 		})
 	}

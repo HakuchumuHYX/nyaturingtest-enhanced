@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
+
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 var weatherCodes = map[int64]string{
@@ -28,11 +30,11 @@ type forecast struct {
 
 var weatherCache sync.Map
 
-func Weather(ctx context.Context, client *http.Client, segment gjson.Result) string {
-	return WeatherOn(ctx, client, segment, "")
+func Weather(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result) string {
+	return WeatherOn(ctx, store, client, segment, "")
 }
 
-func WeatherOn(ctx context.Context, client *http.Client, segment gjson.Result, day string) string {
+func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result, day string) string {
 	city := segment.Get("city").Str
 	if city == "" {
 		return ""
@@ -49,44 +51,67 @@ func WeatherOn(ctx context.Context, client *http.Client, segment gjson.Result, d
 			"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&past_days=1&forecast_days=2"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			log.Print(err)
+			store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
 		resp, err := client.Do(req)
 		if err != nil {
-			log.Print(err)
+			store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			log.Printf("天气服务 HTTP %d", resp.StatusCode)
+			store.Warningf("天气服务 HTTP %d", resp.StatusCode)
 			return ""
 		}
 		var raw json.RawMessage
 		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-			log.Print(err)
+			store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
 		data = gjson.ParseBytes(raw)
 		weatherCache.Store(coords, forecast{data, time.Now().Add(30 * time.Minute)})
 	}
-	daily := func(index string) string {
-		d := data.Get("daily")
-		text := fmt.Sprintf("%.0f～%.0f°C %s", d.Get("temperature_2m_min."+index).Float(), d.Get("temperature_2m_max."+index).Float(), weatherCodes[d.Get("weather_code."+index).Int()])
-		if rain := d.Get("precipitation_probability_max." + index).Int(); rain > 0 {
-			text += fmt.Sprintf("（降水概率 %d%%）", rain)
+	daily := data.Get("daily")
+	forecastFor := func(date string) string {
+		for i, d := range daily.Get("time").Array() {
+			if d.Str != date {
+				continue
+			}
+			index := "." + strconv.Itoa(i)
+			low, high, code := daily.Get("temperature_2m_min"+index), daily.Get("temperature_2m_max"+index), daily.Get("weather_code"+index)
+			if low.Type != gjson.Number || high.Type != gjson.Number || code.Type != gjson.Number {
+				if day != "" {
+					store.Warningf("指定日期天气字段无效: %s", date)
+				}
+				break
+			}
+			text := fmt.Sprintf("%.0f～%.0f°C %s", low.Float(), high.Float(), weatherCodes[code.Int()])
+			if rain := daily.Get("precipitation_probability_max" + index).Int(); rain > 0 {
+				text += fmt.Sprintf("（降水概率 %d%%）", rain)
+			}
+			return text
 		}
-		return text
+		return ""
 	}
 	if day != "" {
-		for i, date := range data.Get("daily.time").Array() {
-			if date.Str == day {
-				return city + " " + daily(strconv.Itoa(i))
-			}
+		if text := forecastFor(day); text != "" {
+			return city + " " + text
 		}
 		return ""
 	}
 	current := data.Get("current")
-	return fmt.Sprintf("%s，现在 %.0f°C %s，体感 %.0f°C；今天 %s；明天 %s", city, current.Get("temperature_2m").Float(),
-		weatherCodes[current.Get("weather_code").Int()], current.Get("apparent_temperature").Float(), daily("1"), daily("2"))
+	date, _, _ := strings.Cut(current.Get("time").Str, "T")
+	today, err := time.Parse(time.DateOnly, date)
+	temp, code, apparent := current.Get("temperature_2m"), current.Get("weather_code"), current.Get("apparent_temperature")
+	if err != nil || temp.Type != gjson.Number || code.Type != gjson.Number || apparent.Type != gjson.Number {
+		store.Warningf("实时天气日期或气温字段无效")
+		return ""
+	}
+	first, next := forecastFor(date), forecastFor(today.AddDate(0, 0, 1).Format(time.DateOnly))
+	if first == "" || next == "" {
+		store.Warningf("天气预报缺少今天或明天的数据")
+		return ""
+	}
+	return fmt.Sprintf("%s，现在 %.0f°C %s，体感 %.0f°C；今天 %s；明天 %s", city, temp.Float(), weatherCodes[code.Int()], apparent.Float(), first, next)
 }

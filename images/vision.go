@@ -82,7 +82,7 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
-// 头像和生图结果使用调用方的超时，只有群消息图片需要 QQ 缓存与重试。
+// 头像使用调用方的超时，只有群消息图片需要 QQ 缓存与重试。
 func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
 	data, _, err := l.download(ctx, url, false)
 	return data, err

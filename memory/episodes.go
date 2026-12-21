@@ -167,7 +167,7 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 	var vectors [][]float32
 	if len(texts) > 0 {
 		var err error
-		vectors, err = Embed(ctx, index.HTTP, index.Config.Embedding, texts, "")
+		vectors, err = Embed(ctx, index.Store, index.HTTP, index.Config.Embedding, texts, "")
 		if err != nil {
 			log.Printf("记忆待补算: %v", err)
 		}

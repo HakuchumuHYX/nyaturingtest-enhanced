@@ -67,7 +67,7 @@ func (p *Plugin) maintain() {
 	}
 	deleted := remove(`DELETE FROM nyabot_memories WHERE expires_at<?`)
 	forgotten := remove(`DELETE FROM nyabot_threads WHERE forget_at<=?`)
-	index := memory.Index{DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
+	index := memory.Index{Store: p.Store, DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
 	var filled, pending int
 	record(index.Fill(p.ctx, &filled))
 	record(p.DB.QueryRowContext(p.ctx, `SELECT count(*) FROM nyabot_memories WHERE embedding IS NULL`).Scan(&pending))
@@ -90,7 +90,7 @@ func (p *Plugin) maintain() {
 		VALUES(?,?,?,?)`, start.UnixMilli(), time.Now().UnixMilli(), status, string(detail))
 }
 
-func pruneCache() {
+func (p *Plugin) pruneCache() {
 	now := time.Now()
 	for folder, age := range map[string]time.Duration{"raw": 48 * time.Hour, "caption": 30 * 24 * time.Hour} {
 		dir := filepath.Join(config.CacheDir, folder)
@@ -99,18 +99,18 @@ func pruneCache() {
 			continue
 		}
 		if err != nil {
-			log.Print(err)
+			p.Store.Warningf("清理缓存失败: %v", err)
 			continue
 		}
 		for _, entry := range files {
 			info, err := entry.Info()
 			if err != nil {
-				log.Print(err)
+				p.Store.Warningf("清理缓存失败: %v", err)
 				continue
 			}
 			if info.Mode().IsRegular() && now.Sub(info.ModTime()) > age {
 				if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-					log.Print(err)
+					p.Store.Warningf("清理缓存失败: %v", err)
 				}
 			}
 		}

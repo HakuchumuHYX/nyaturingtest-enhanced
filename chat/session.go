@@ -3,7 +3,7 @@ package chat
 import (
 	"context"
 	"database/sql"
-	"log"
+	"math"
 	"net/http"
 	"slices"
 	"sync"
@@ -77,6 +77,10 @@ type Session struct {
 
 func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
 	state, err := storage.Load(rt.DB, id)
+	if err == sql.ErrNoRows {
+		rt.Store.Warningf("已启用的群 %s 缺少会话，初始化为空预设", id)
+		return rt.Reconfigure(parent, id, "", nil, false)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -136,14 +140,14 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 	rt.limitsMu.Unlock()
 	role, ok := config.Presets()[state.Preset]
 	if !ok && state.Preset != "" {
-		log.Printf("群 %s 预设 %s 不存在，暂停发言", id, state.Preset)
+		rt.Store.Warningf("群 %s 预设 %s 不存在，暂停发言", id, state.Preset)
 	}
 	if state.Life == "" {
 		state.Life = role.Seed
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Session{
-		index:   memory.Index{DB: rt.DB, HTTP: rt.HTTP, Config: rt.Settings, Group: id},
+		index:   memory.Index{Store: rt.Store, DB: rt.DB, HTTP: rt.HTTP, Config: rt.Settings, Group: id},
 		Runtime: rt, groupLimits: limits, ID: id, Role: role, state: state, history: history,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
 	}
@@ -235,6 +239,12 @@ func (s *Session) Snapshot() storage.State {
 	return s.state
 }
 
+func (s *Session) RecentMessages() []messages.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.history[max(0, len(s.history)-20):])
+}
+
 func (s *Session) Overview() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -246,17 +256,17 @@ func (s *Session) Overview() map[string]any {
 		return t.UnixMilli()
 	}
 	var last, muted any
-	unread := 0
-	for _, m := range s.history {
-		if m.Time.After(s.state.Read) && m.Name != s.Role.Name {
-			unread++
-		}
-		last = ms(m.Time)
+	unread := unreadCount(s.history[unreadStart(s.history, s.state.Read):], s.Role.Name)
+	if len(s.history) > 0 {
+		last = ms(s.history[len(s.history)-1].Time)
 	}
 	if s.mutedUntil.After(now) {
 		muted = ms(s.mutedUntil)
 	}
 	mood := settle(s.state, now)
+	for i, v := range mood {
+		mood[i] = math.RoundToEven(v*100) / 100
+	}
 	return map[string]any{
 		"id": s.ID, "name": s.Role.Name, "preset": s.state.Preset, "worker_alive": s.ctx.Err() == nil,
 		"background_tasks": s.activeTasks.Load(), "queue": len(s.pending), "unread": unread, "last_look_ms": ms(s.lastLook), "last_speak_ms": ms(s.state.Spoke),
@@ -311,7 +321,7 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 	if m.ForwardID != "" && s.Role.Name != "" {
 		s.spawn(func() {
 			if err := s.expand(self, m); err != nil {
-				log.Print(err)
+				s.Store.Warningf("群 %s: %v", s.ID, err)
 			}
 		})
 	}
@@ -365,7 +375,7 @@ func (s *Session) worker() {
 		defer s.mu.Unlock()
 		for _, m := range append(s.processing, s.pending...) {
 			if err := s.remember(m.WithoutMarkers()); err != nil {
-				log.Print(err)
+				s.Store.Warningf("群 %s: %v", s.ID, err)
 			}
 		}
 		s.processing, s.pending, s.originals = nil, nil, nil
@@ -379,7 +389,7 @@ func (s *Session) worker() {
 			return
 		case now := <-scan.C:
 			if err := s.initiate(now); err != nil {
-				log.Print(err)
+				s.Store.Warningf("群 %s: %v", s.ID, err)
 			}
 			continue
 		case <-s.wake:

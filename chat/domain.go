@@ -23,7 +23,10 @@ func settle(state storage.State, now time.Time) [3]float64 {
 	}
 }
 
-func settledAffinity(level float64, updated, now time.Time) float64 {
+func SettledAffinity(level float64, updated, now time.Time) float64 {
+	if level >= 0 {
+		return level
+	}
 	return level * math.Exp2(-max(0, now.Sub(updated).Hours())/72)
 }
 
@@ -108,7 +111,7 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 				if err != nil {
 					return err
 				}
-				level = settledAffinity(level, last, now)
+				level = SettledAffinity(level, last, now)
 			}
 			change := changes[user]
 			delta := change.Int()

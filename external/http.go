@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, body any) (gjson.Result, error) {
@@ -33,7 +35,7 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		return gjson.Result{}, fmt.Errorf("%s: HTTP %d", endpoint.Model, res.StatusCode)
+		return gjson.Result{}, webconsole.HTTPError(res.StatusCode)
 	}
 	var raw json.RawMessage
 	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
@@ -42,7 +44,9 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 	return gjson.ParseBytes(raw), nil
 }
 
-func Search(ctx context.Context, client *http.Client, e config.Endpoint, query, question string) ([]string, error) {
+func Search(ctx context.Context, store *webconsole.Store, group string, client *http.Client, e config.Endpoint, query, question string) (results []string, err error) {
+	start := time.Now()
+	defer func() { store.Call("web_search", "search", group, start, err) }()
 	e.URL = strings.TrimRight(e.URL, "/") + "/search"
 	body := map[string]any{"query": prompts.Prefix(query, 128), "count": 5}
 	if question != "" {
@@ -53,7 +57,14 @@ func Search(ctx context.Context, client *http.Client, e config.Endpoint, query, 
 		return nil, err
 	}
 	lines := []string{}
-	for _, row := range response.Get("results").Array() {
+	rows := response.Get("results")
+	if !rows.IsArray() {
+		return nil, fmt.Errorf("搜索响应缺少 results 数组")
+	}
+	for _, row := range rows.Array() {
+		if !row.IsObject() {
+			return nil, fmt.Errorf("搜索结果不是对象")
+		}
 		date := prompts.Prefix(row.Get("date").Str, 10)
 		if date == "" {
 			date = "日期不明"
