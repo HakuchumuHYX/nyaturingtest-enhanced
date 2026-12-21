@@ -14,6 +14,7 @@ import (
 	"github.com/6tail/lunar-go/HolidayUtil"
 )
 
+// RestDay 判断日期是否为休息日（含法定节假日和调休），并返回中文说明。
 func RestDay(t time.Time) (bool, string) {
 	if h := HolidayUtil.GetHoliday(t.Format(time.DateOnly)); h != nil {
 		if h.IsWork() {
@@ -29,11 +30,13 @@ func RestDay(t time.Time) (bool, string) {
 
 var slot = regexp.MustCompile(`\{\{\.([a-z_.]+)\}\}`)
 
+// Render 把模板中的 {{.key}} 占位符替换为 args 中的值，只替换一次。
 func Render(text string, args map[string]string) string {
 	// 替换一次，群消息内出现的模板语法按原文保留。
 	return slot.ReplaceAllStringFunc(text, func(s string) string { return args[s[3:len(s)-2]] })
 }
 
+// Dynamic 按指定键顺序把 fields 序列化为 payload 并渲染模板，避免 map 排序影响缓存前缀。
 func Dynamic(text string, keys []string, fields map[string]any, args map[string]string) (string, error) {
 	// Go map 序列化按键名排序，会改变缓存前缀。
 	var buf bytes.Buffer
@@ -59,6 +62,7 @@ func Dynamic(text string, keys []string, fields map[string]any, args map[string]
 	return Render(text, args), nil
 }
 
+// Prefix 按字符数截断文本，不加省略号。
 func Prefix(text string, limit int) string {
 	if utf8.RuneCountInString(text) <= limit {
 		return text
@@ -68,10 +72,12 @@ func Prefix(text string, limit int) string {
 
 var stickerTags = strings.Split(StickerTags, "、")
 
+// StickerTag 判断标签是否属于允许的表情包分类。
 func StickerTag(tag string) bool {
 	return slices.Contains(stickerTags, tag)
 }
 
+// Limit 把文本限制在 n 个字符内，超长时截断并追加省略号。
 func Limit(s string, n int) string {
 	if n <= 0 {
 		return ""
@@ -82,6 +88,7 @@ func Limit(s string, n int) string {
 	return strings.TrimRightFunc(string([]rune(s)[:n-1]), unicode.IsSpace) + "…"
 }
 
+// TimeInfo 生成带日期、星期、时段和节假日/工作日说明的时间文本。
 func TimeInfo(t time.Time) string {
 	period := "深夜"
 	switch h := t.Hour(); {
@@ -101,6 +108,7 @@ func TimeInfo(t time.Time) string {
 	return fmt.Sprintf("%s 周%c [%s] [%s]", t.Format("2006年01月02日 15:04"), []rune("日一二三四五六")[t.Weekday()], period, day)
 }
 
+// NextDays 返回从明天起六天的日期、星期及休息/调休标注。
 func NextDays(day time.Time) string {
 	var days []string
 	for i := 1; i <= 6; i++ {

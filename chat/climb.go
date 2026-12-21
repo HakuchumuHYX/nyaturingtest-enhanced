@@ -62,6 +62,7 @@ func (s *Session) correct(feedback gjson.Result, batch []messages.Message, refs 
 	})
 }
 
+// climb 分批回溯错过的消息，逐批走观察者更新心情和好感，直到追上本轮看群起点。
 func (s *Session) climb(self int64, after, before, previousLook time.Time) error {
 	var recent []messages.Message
 	for {

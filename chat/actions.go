@@ -80,6 +80,7 @@ func (s *Session) facesPrompt(self int64) string {
 	return s.reactionPrompt
 }
 
+// MemberName 解析成员群名片，优先使用已存记录，缺失时向 OneBot 查询并做重名区分。
 func (s *Session) MemberName(self int64, id string, known bool) string {
 	if id == fmt.Sprint(self) {
 		return s.Role.Name
@@ -172,6 +173,7 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 	return result
 }
 
+// ReadMessage 把 OneBot 事件转换为内部消息，解析 @、引用原消息并识别表情与图片。
 func (s *Session) ReadMessage(self int64, event gjson.Result) messages.Message {
 	s.facesPrompt(self)
 	s.faces.Lock()
@@ -196,6 +198,7 @@ func (s *Session) ReadMessage(self int64, event gjson.Result) messages.Message {
 	return messages.Read(event, s.Role.Name, segments, faces, names, original)
 }
 
+// RecordAction 把不进对话的群动作（贴表情、戳一戳等）直接写入历史，不放入待处理队列。
 func (s *Session) RecordAction(m messages.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -208,6 +211,7 @@ func (s *Session) RecordAction(m messages.Message) error {
 	return nil
 }
 
+// Reaction 记录群友给消息贴的表情；同一消息同一表情的多人回应合并为一条历史记录。
 func (s *Session) Reaction(self int64, m messages.Message, emoji string, count int64) error {
 	s.facesPrompt(self)
 	m.ReactionEmoji = emoji
@@ -309,6 +313,7 @@ func (s *Session) resolveActions(self int64, batch []messages.Message, feedback 
 	return actions
 }
 
+// actions 执行本轮决策中的贴表情和戳一戳，发送前再次确认会话状态。
 func (s *Session) actions(self int64, a turnActions) {
 	if a.messageID != 0 && s.canSend() {
 		if _, err := s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": a.messageID, "emoji_id": a.emojiID, "set": true}); err != nil {
@@ -322,6 +327,7 @@ func (s *Session) actions(self int64, a turnActions) {
 	}
 }
 
+// expand 读取合并转发内容（最多两层），附上图片让后台模型生成摘要并回写到原消息。
 func (s *Session) expand(self int64, m messages.Message) error {
 	var lines []string
 	var pictures []llm.Image

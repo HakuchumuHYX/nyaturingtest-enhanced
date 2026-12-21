@@ -11,6 +11,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// waitPictures 等待本轮图片描述完成，最长 15 秒，超时后先用占位文本继续处理。
 func (s *Session) waitPictures(batch []messages.Message) {
 	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
@@ -29,6 +30,7 @@ func (s *Session) waitPictures(batch []messages.Message) {
 	}
 }
 
+// describe 逐张下载并描述消息里的图片，回填占位标记，并按需把表情包收进图库。
 func (s *Session) describe(m messages.Message) {
 	defer close(m.CaptionDone)
 	var direct, quoted int

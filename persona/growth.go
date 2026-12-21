@@ -1,3 +1,4 @@
+// Package persona 管理角色的人设状态与成长：日程状态、群层与人生线整理、日记和每日动态。
 package persona
 
 import (
@@ -22,6 +23,7 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// Group 是每日整理某个群层时传入的群会话上下文；Context 取消时停止该群任务。
 type Group struct {
 	ID      string
 	Context context.Context
@@ -434,6 +436,7 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 	return nil
 }
 
+// RecentFeed 返回最近刷到的动态条目，附带日期前缀。
 func (s Status) RecentFeed() []string {
 	items := []string{}
 	for _, item := range s.Feed.Array() {
@@ -443,6 +446,7 @@ func (s Status) RecentFeed() []string {
 	return items
 }
 
+// GrowthStats 记录一次成长整理中的人生线、日记、群层和动态更新结果。
 type GrowthStats struct {
 	LifeUntil   *string  `json:"life_until"`
 	LifeFailed  bool     `json:"life_failed"`
@@ -452,6 +456,7 @@ type GrowthStats struct {
 	Feed        int      `json:"feed"`
 }
 
+// RefreshFeed 根据人生线、当前状态和打算生成搜索词，联网挑选最多 6 条新动态并保留近三天内容。
 func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.Preset, stats *GrowthStats) error {
 	if t.Search.Key == "" {
 		return nil
@@ -598,6 +603,7 @@ func (t *Timeline) writeLife(ctx context.Context, preset string, role config.Pre
 	return t.writeGrowth(ctx, preset, "life", prompts.Render(prompts.PersonaLife, args))
 }
 
+// Grow 从各群和人生线水位补齐到昨天，按天整理群层、日记和人生线；某天失败即返回，下次从此处继续。
 func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, groups []Group, stats *GrowthStats) error {
 	stats.Updated = []string{}
 	stats.Blocked = []string{}

@@ -1,3 +1,4 @@
+// Package llm 封装模型调用：JSON 解析与修复、重试、熔断、Token 用量记录和 WebConsole 上报。
 package llm
 
 import (
@@ -26,6 +27,7 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// Client 绑定一个模型端点，记录最近错误并在限流时触发短时熔断。
 type Client struct {
 	last     atomic.Pointer[webconsole.CallError]
 	Store    *webconsole.Store
@@ -42,6 +44,7 @@ func (c *Client) failure(kind string, cause error) error {
 	return failure
 }
 
+// Status 返回端点、最近失败信息和剩余熔断时间，供 WebConsole 展示。
 func (c *Client) Status() map[string]any {
 	var kind, msg string
 	if failure := c.last.Load(); failure != nil {
@@ -53,6 +56,7 @@ func (c *Client) Status() map[string]any {
 		"last_error_type": kind, "circuit_remaining_seconds": max(0, c.resume.Load()-time.Now().UnixMilli()) / 1000}
 }
 
+// New 创建端点客户端；SDK 自动重试关闭，由调用层统一处理重试与失败分类。
 func New(db *sql.DB, httpClient *http.Client, name string, e config.Endpoint) *Client {
 	sdk := openai.NewClient(
 		option.WithBaseURL(strings.TrimRight(e.URL, "/")+"/"),
@@ -109,6 +113,7 @@ func parse(text string) (gjson.Result, error) {
 	return gjson.ParseBytes(normalized), nil
 }
 
+// Score 把模型输出的布尔值或数字解析为 0～1 分数，无效值返回 fallback。
 func Score(raw gjson.Result, fallback float64) float64 {
 	if raw.Type == gjson.True {
 		return 1
@@ -123,18 +128,22 @@ func Score(raw gjson.Result, fallback float64) float64 {
 	return max(0, min(1, value))
 }
 
+// Image 是随请求发送的一张图片及其占位标签。
 type Image struct{ Label, URL string }
 
+// Generate 发起一次对话请求，并在网络或内容错误时重试，允许修复模型输出的 JSON。
 func (c *Client) Generate(ctx context.Context, session, system, prompt string, images ...Image) (gjson.Result, error) {
 	return c.generate(ctx, session, system, prompt, false, images...)
 }
 
+// MaterialBytes 估算请求还能容纳的素材字节数。
 // 对两个纯文本消息按 UTF-8 字节保守估算，另留消息模板开销。实际用量以上游 usage 为准。
 func (c *Client) MaterialBytes(system, fixed string) int {
 	const framing = 64
 	return c.endpoint.ContextTokens - int(c.endpoint.MaxTokens) - framing - len(system) - len(fixed)
 }
 
+// Daily 发起每日长期整理类请求：先检查上下文容量，要求完整 JSON 对象且不做残缺修复。
 func (c *Client) Daily(ctx context.Context, session, system, prompt string) (gjson.Result, error) {
 	if c.MaterialBytes(system, prompt) < 0 {
 		return gjson.Result{}, errors.New("群层请求超过上下文容量")

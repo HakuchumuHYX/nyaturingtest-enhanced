@@ -29,9 +29,13 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// Blocked 表示生图请求被上游拒绝（通常是内容安全策略）。
 var Blocked = errors.New("生图被拒绝")
+
+// MissingPortrait 表示自拍缺少可用的角色定妆照。
 var MissingPortrait = errors.New("缺少定妆照")
 
+// Media 是要发送或入库的图片/表情包数据及其描述信息。
 type Media struct {
 	Taken                          time.Time
 	Data                           []byte
@@ -240,6 +244,7 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 	return data, err
 }
 
+// Photo 生成一张新照片：自拍会附上定妆照，先用后台模型改写提示词，再调用生图接口并补充描述。
 func (l *Library) Photo(ctx context.Context, group string, role config.Preset, kind, describe string) (Media, error) {
 	now := time.Now()
 	line := fmt.Sprintf("拍摄时间：%d 月 %s，光线、天色和季节按这个时间来。", now.Month(), now.Format("15:04"))
@@ -297,6 +302,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	return Media{Data: jpeg, Caption: caption, Kind: kind, Request: describe, Digest: digest, Taken: now}, nil
 }
 
+// OldPhoto 从相册读取一条旧照片记录的文件和数据。
 func (l *Library) OldPhoto(ctx context.Context, preset string, m Media) (Media, error) {
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
@@ -311,6 +317,7 @@ func (l *Library) OldPhoto(ctx context.Context, preset string, m Media) (Media, 
 	return m, err
 }
 
+// Discard 清理尚未发送的新照片文件或临时记录。
 func (l *Library) Discard(m Media) {
 	if m.Taken.IsZero() {
 		return
@@ -322,6 +329,7 @@ func (l *Library) Discard(m Media) {
 	}
 }
 
+// Sent 在媒体发送成功后更新最近发送时间；新照片会同时落盘、建索引并计算向量。
 func (l *Library) Sent(ctx context.Context, group, preset string, m Media) error {
 	now := storage.Stamp(time.Now())
 	if m.Kind == "sticker" {

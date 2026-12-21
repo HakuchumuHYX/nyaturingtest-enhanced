@@ -19,6 +19,7 @@ import (
 
 var backupLock sync.Mutex
 
+// Backup 生成数据库一致性快照并连同媒体文件打包为 zip，只保留最新备份，随后清理过期历史消息和用量。
 func Backup(db *sql.DB, dir string) error {
 	backupLock.Lock()
 	defer backupLock.Unlock()

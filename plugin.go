@@ -1,3 +1,5 @@
+// Package nyaturingtest 实现 QQ 群聊角色插件：接收 ZeroBot 事件，管理各群会话、记忆与聊天，
+// 定时整理人设和记忆，并可选提供 WebConsole 只读查询接口。
 package nyaturingtest
 
 import (
@@ -25,8 +27,10 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// ErrUnconfigured 表示找不到插件配置，宿主可以只运行基础功能而不启动聊天插件。
 var ErrUnconfigured = errors.New("缺少 plugins/nyaturingtest/config.json，聊天插件未启动")
 
+// Plugin 持有插件进程级状态：已启用群的会话、定时任务、配置和数据库。
 type Plugin struct {
 	*chat.Runtime
 	ctx      context.Context
@@ -43,6 +47,7 @@ type Plugin struct {
 	names    map[string]any
 }
 
+// Start 加载配置和已启用群，注册事件处理与定时任务；缺少默认配置时返回 ErrUnconfigured。
 func Start(parent context.Context) (*Plugin, error) {
 	cfg, err := config.Load()
 	if os.IsNotExist(err) && os.Getenv("NYATURINGTEST_CONFIG_FILE") == "" {
@@ -202,6 +207,7 @@ func (p *Plugin) load() error {
 	return nil
 }
 
+// Close 停止定时任务和事件处理，等待各群 worker 与后台整理退出，再关闭数据库。
 func (p *Plugin) Close() {
 	p.cancel()
 	if p.api != nil {

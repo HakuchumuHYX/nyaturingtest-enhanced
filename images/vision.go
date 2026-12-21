@@ -38,6 +38,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// Library 是表情包和相册共用的存储、HTTP 客户端、配置及后台模型。
 type Library struct {
 	mediaMu  sync.Mutex // 串行提交媒体索引和对应文件，网络请求在锁外完成。
 	DB       *sql.DB
@@ -82,6 +83,7 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
+// Fetch 下载调用方指定的图片地址，不做群消息图片的缓存与重试。
 // 头像使用调用方的超时，只有群消息图片需要 QQ 缓存与重试。
 func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
 	data, _, err := l.download(ctx, url, false)
@@ -171,12 +173,14 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 	}
 }
 
+// Picture 是下载并预处理后的图片，包含原始字节、模型输入和内容摘要。
 type Picture struct {
 	Data        []byte
 	Input       llm.Image
 	Ext, Digest string
 }
 
+// ReadPicture 在下载并发限制下获取并预处理群消息图片；失败时返回可展示的占位原因。
 func (l *Library) ReadPicture(ctx context.Context, url, unique string) (Picture, string, error) {
 	select {
 	case downloads <- struct{}{}:
@@ -224,6 +228,7 @@ func jpegBytes(img image.Image, quality int) ([]byte, error) {
 }
 
 // Chat 只看原图首帧。描述请求可能比看群等待时间更长，先把原图交给会话。
+// Prepare 校验图片像素，按最长边 1280 缩放并编码为 data URL，返回扩展名。
 func Prepare(data []byte) (llm.Image, string, error) {
 	img, ext, err := decode(data)
 	if err != nil {
@@ -340,6 +345,7 @@ func cleanCaption(text string) string {
 	return prompts.Prefix(normalizeCaption(text), 120)
 }
 
+// StickerInfo 是表情包描述中决定是否收录的字段。
 type StickerInfo struct {
 	Reaction, Subject string
 	Tags              []string
@@ -352,6 +358,7 @@ func stickerCaption(reaction, subject string) string {
 	return reaction
 }
 
+// NoteSeen 增加表情包出现次数并更新最近出现时间；重压缩图片按描述匹配回原图。
 func (l *Library) NoteSeen(digest string) error {
 	now := storage.Stamp(time.Now())
 	res, err := l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=? WHERE digest=? AND blocked=0`, now, digest)
@@ -393,6 +400,7 @@ func cachedCaption(digest string) string {
 	return ""
 }
 
+// Describe 生成或读取按摘要缓存的图片描述；表情包先拼动图九宫格，可收录时返回 StickerInfo。
 func (l *Library) Describe(ctx context.Context, group string, pic Picture, sticker bool) (string, *StickerInfo, error) {
 	data, input, ext := pic.Data, pic.Input, pic.Ext
 	path := captionPath(pic.Digest)
@@ -450,6 +458,7 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 	return caption, keep, nil
 }
 
+// Collect 把通过筛选的表情包存入图库并计算向量；同描述条目会合并计数，已拉黑或已存在则跳过。
 func (l *Library) Collect(ctx context.Context, group string, pic Picture, info StickerInfo, quoted bool) error {
 	digest, ext, data := pic.Digest, pic.Ext, pic.Data
 	caption, subject := info.Reaction, info.Subject

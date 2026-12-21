@@ -18,6 +18,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// initiate 在群聊静默足够久且处于允许时段时，尝试让角色主动开一个话题。
 func (s *Session) initiate(now time.Time) (err error) {
 	minute := now.Hour()*60 + now.Minute()
 	rest, _ := prompts.RestDay(now)

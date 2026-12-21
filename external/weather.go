@@ -30,10 +30,12 @@ type forecast struct {
 
 var weatherCache sync.Map
 
+// Weather 返回状态片段所在城市的当前天气和今明两天预报；缺少城市或查询失败返回空串。
 func Weather(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result) string {
 	return WeatherOn(ctx, store, client, segment, "")
 }
 
+// WeatherOn 查询指定历史或未来日期（YYYY-MM-DD）的天气；day 为空时返回当前天气和今明预报。
 func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result, day string) string {
 	city := segment.Get("city").Str
 	if city == "" {

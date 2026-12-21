@@ -16,11 +16,13 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// Kinds 把待办事项类型映射为给模型和群友看的中文标签。
 var Kinds = map[string]string{
 	"matter": "ta的事", "state": "ta的状况", "promise": "你答应ta的",
 	"recommend": "ta安利给你的", "group": "群里约好的",
 }
 
+// ThreadItem 是一条待跟进事项在提示词和接口里使用的表示。
 type ThreadItem struct {
 	Ref     string `json:"ref"`
 	Who     string `json:"who"`
@@ -31,12 +33,14 @@ type ThreadItem struct {
 	User    string `json:"-"`
 }
 
+// Threads 是一次查询得到的待跟进事项集合，ids 保存对外引用编号到数据库 ID 的映射。
 type Threads struct {
 	Since string
 	Items []ThreadItem
 	ids   map[string]string
 }
 
+// OpenThreads 读取群内尚未过期的事项；未传 batch 时按全群查询，all 为真时包含尚未到期提醒的事项。
 func OpenThreads(db *sql.DB, group string, batch []messages.Message, all bool) (Threads, error) {
 	out := Threads{Items: []ThreadItem{}, ids: map[string]string{}}
 	users := map[string]bool{"": true}
@@ -75,6 +79,7 @@ func OpenThreads(db *sql.DB, group string, batch []messages.Message, all bool) (
 	return out, rows.Err()
 }
 
+// Close 在事务里删除模型标记为已完成的待跟进事项。
 func (threads Threads) Close(tx *sql.Tx, refs gjson.Result) error {
 	if !refs.IsArray() {
 		return nil

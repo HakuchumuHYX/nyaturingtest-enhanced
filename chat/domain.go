@@ -23,6 +23,7 @@ func settle(state storage.State, now time.Time) [3]float64 {
 	}
 }
 
+// SettledAffinity 返回好感度随时间衰减后的值；负值按每 72 小时减半，非负值保持不变。
 func SettledAffinity(level float64, updated, now time.Time) float64 {
 	if level >= 0 {
 		return level
@@ -55,6 +56,8 @@ func emotion(current [3]float64, raw gjson.Result) ([3]float64, bool) {
 	return current, valid
 }
 
+// apply 把一轮观察结果写入会话状态：心情、摘要、已读进度和活跃成员的好感度。
+// climbing 为真时只要求进度单调推进，不覆盖已读进度。
 func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbing, glancing bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -1,3 +1,4 @@
+// Package chat 管理各启用群的会话：消息队列、看群决策、角色回复、记忆召回与人设状态推进。
 package chat
 
 import (
@@ -22,6 +23,7 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// Runtime 是插件进程内各群会话共享的依赖和调用入口。
 type Runtime struct {
 	// 配额属于群，禁用后重新启用也要沿用。
 	limitsMu                   sync.Mutex
@@ -47,6 +49,7 @@ type groupLimits struct {
 	attempts    int
 }
 
+// Session 管理单个群的运行状态、消息历史和后台 worker；启用、重置或换预设时整体替换。
 type Session struct {
 	*Runtime
 	*groupLimits
@@ -75,6 +78,7 @@ type Session struct {
 	groupInfo                    string
 }
 
+// Start 为已启用的群恢复状态并启动 worker；数据库缺少会话记录时以空预设初始化。
 func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
 	state, err := storage.Load(rt.DB, id)
 	if err == sql.ErrNoRows {
@@ -91,6 +95,7 @@ func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
 	return rt.startWorker(parent, id, state, history, nil, false), nil
 }
 
+// Reconfigure 启用、更换预设或重置一个群，并启动新的 worker。
 // 修改和重新读取在同一事务内完成。读取失败时仍能用旧快照恢复 worker。
 func (rt *Runtime) Reconfigure(parent context.Context, id, preset string, previous *Session, reset bool) (*Session, error) {
 	if previous != nil {
@@ -127,6 +132,7 @@ func (rt *Runtime) Reconfigure(parent context.Context, id, preset string, previo
 	return rt.startWorker(parent, id, state, history, previous, reset), err
 }
 
+// startWorker 创建群会话并启动消息 worker 和每 5 分钟一次的分段记忆整理。
 func (rt *Runtime) startWorker(parent context.Context, id string, state storage.State, history []messages.Message, previous *Session, reset bool) *Session {
 	rt.limitsMu.Lock()
 	if rt.limits == nil {
@@ -182,18 +188,22 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 	return s
 }
 
+// Stop 停止该群 worker 并等待在途后台任务退出。
 func (s *Session) Stop() {
 	s.cancel()
 	<-s.done
 	s.background.Wait()
 }
 
+// Context 返回随群会话取消的上下文。
 func (s *Session) Context() context.Context { return s.ctx }
 
+// Maintain 在每日维护中整理该群的记忆碎片并补齐向量。
 func (s *Session) Maintain() (memory.DigestStats, error) {
 	return s.index.Maintain(s.ctx, s.Background, s.Role.Name)
 }
 
+// Refresh 在后台整理完成后重新读取人设层、群志和人生线，并让记忆索引失效以重载。
 func (s *Session) Refresh() error {
 	s.index.Invalidate()
 	state, err := storage.Load(s.DB, s.ID)
@@ -211,6 +221,7 @@ func (s *Session) Refresh() error {
 	return nil
 }
 
+// SetMute 根据禁言通知更新本群静音截止时间；全员禁言按永久处理。
 func (s *Session) SetMute(subtype string, everyone bool, seconds int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -226,6 +237,7 @@ func (s *Session) SetMute(subtype string, everyone bool, seconds int64) {
 	}
 }
 
+// Wake 非阻塞地提醒 worker 尽快查看新消息。
 func (s *Session) Wake() {
 	select {
 	case s.wake <- struct{}{}:
@@ -233,18 +245,21 @@ func (s *Session) Wake() {
 	}
 }
 
+// Snapshot 返回会话持久化状态的副本。
 func (s *Session) Snapshot() storage.State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state
 }
 
+// RecentMessages 返回最近 20 条消息的副本。
 func (s *Session) RecentMessages() []messages.Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.history[max(0, len(s.history)-20):])
 }
 
+// Overview 汇总当前群供 WebConsole 和状态查询使用的运行概览。
 func (s *Session) Overview() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -285,6 +300,7 @@ func (s *Session) messageBatches() [][]messages.Message {
 	return [][]messages.Message{s.history, s.processing, s.pending}
 }
 
+// RecentContent 从最近 20 条消息中查找指定消息的正文。
 func (s *Session) RecentContent(id string) (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -296,6 +312,7 @@ func (s *Session) RecentContent(id string) (string, bool) {
 	return "", false
 }
 
+// Enqueue 将群消息放入待处理队列，按需启动转发展开和图片描述任务；队列满时丢弃最旧一条。
 func (s *Session) Enqueue(m messages.Message, self int64) error {
 	if m.User == messages.GroupBot {
 		s.sending.Lock()
@@ -337,6 +354,7 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 	return nil
 }
 
+// Recall 用撤回占位替换历史和当前批次中的消息正文，并同步到数据库。
 func (s *Session) Recall(id, content string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -368,6 +386,7 @@ func (s *Session) remember(m messages.Message) error {
 	return err
 }
 
+// worker 串行消费消息批次：等待图片描述、保存历史、触发看群与发言，并处理静默开话题和爬楼。
 func (s *Session) worker() {
 	defer close(s.done)
 	defer func() {

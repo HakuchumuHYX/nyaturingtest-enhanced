@@ -1,3 +1,4 @@
+// Package webconsole 异步写入 WebConsole 的调用记录、看群决策和诊断日志。
 package webconsole
 
 import (
@@ -24,6 +25,7 @@ type entry struct {
 	args  []any
 }
 
+// Store 用单条后台队列串行写库；未配置或初始化失败时可为 nil，各方法按 nil 安全跳过。
 type Store struct {
 	queue   chan entry
 	done    chan struct{}
@@ -34,6 +36,7 @@ type Store struct {
 	pending atomic.Int64
 }
 
+// Open 打开现有 WebConsole 数据库并校验所需数据表；路径为空或失败时返回 nil 禁用记录。
 func Open(path string) *Store {
 	if path == "" {
 		log.Info().Msg("未设置 webconsole_db，跳过历史记录")
@@ -89,6 +92,7 @@ func Open(path string) *Store {
 	return s
 }
 
+// Close 停止接收新记录，等待队列写完最多 5 秒后取消后台写入。
 func (s *Store) Close() {
 	if s == nil {
 		return
@@ -116,6 +120,7 @@ func (s *Store) reportDrops() {
 	}
 }
 
+// Record 非阻塞地投递一条写库语句；队列满时跳过并累计丢弃数量。
 func (s *Store) Record(query string, args ...any) {
 	if s == nil {
 		return
@@ -138,12 +143,14 @@ func (s *Store) Record(query string, args ...any) {
 	}
 }
 
+// Warningf 输出警告日志并写入一条 WARNING 级诊断记录。
 func (s *Store) Warningf(format string, args ...any) {
 	text := fmt.Sprintf(format, args...)
 	log.Warn().Msg(text)
 	s.diagnostic("WARNING", text)
 }
 
+// Diagnostic 写入一条带调用来源和 gzip 全文的诊断记录。
 func (s *Store) Diagnostic(level, message string) {
 	s.diagnostic(level, message)
 }
@@ -175,15 +182,20 @@ func (s *Store) diagnostic(level, message string) {
 		VALUES(?,?,?,'nyaturingtest',?,?)`, now.UnixMilli(), level, name, string(text[:min(2000, len(text))]), compressed.Bytes())
 }
 
+// CallError 把失败归类为固定分类供统计使用，原始错误保留用于诊断。
 // 调用统计使用固定分类，详细原因只用于诊断。
 type CallError struct {
 	Kind string
 	Err  error
 }
 
+// Error 返回分类和原始错误信息。
 func (e *CallError) Error() string { return e.Kind + ": " + e.Err.Error() }
+
+// Unwrap 支持 errors.Is/As 检查底层错误。
 func (e *CallError) Unwrap() error { return e.Err }
 
+// HTTPError 按 HTTP 状态码构造限流、服务端错误或一般 API 错误分类。
 func HTTPError(status int) *CallError {
 	kind := "api_error"
 	if status == 429 {
@@ -194,6 +206,7 @@ func HTTPError(status int) *CallError {
 	return &CallError{Kind: kind, Err: fmt.Errorf("HTTP %d", status)}
 }
 
+// ErrorKind 把任意错误归类为统计用的错误类型字符串。
 func ErrorKind(err error) string {
 	var call *CallError
 	var network net.Error
@@ -211,6 +224,7 @@ func ErrorKind(err error) string {
 	}
 }
 
+// Call 记录一次模型或外部服务调用，失败时同时写入诊断详情。
 func (s *Store) Call(endpoint, model, group string, start time.Time, err error) {
 	if s == nil {
 		return

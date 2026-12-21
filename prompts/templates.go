@@ -1,3 +1,4 @@
+// Package prompts 保存提示词模板、系统约束和模板渲染工具。
 package prompts
 
 const JsonSystemPrompt = `You are an intelligent agent. Output only valid JSON.`

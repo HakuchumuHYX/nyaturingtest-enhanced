@@ -1,3 +1,4 @@
+// Package memory 负责 Nyabot 的长期记忆：向量召回、重排、分段整理、档案和待办事项。
 package memory
 
 import (
@@ -28,6 +29,7 @@ const instruction = "Given a group chat message, retrieve memories about the cha
 // 读取数据库失败需上报，外部召回和向量异常允许印象查询降级。
 type RecallError struct{ error }
 
+// Index 按群懒加载记忆向量索引；首次检索时读取该群全部带向量的记忆，代际变化后重新加载。
 type Index struct {
 	DB     *sql.DB
 	HTTP   *http.Client
@@ -96,6 +98,7 @@ func (index *Index) load() error {
 	return nil
 }
 
+// Embed 调用 OpenAI 兼容的 Embeddings 接口并把每条向量归一化，同时把调用计入 WebConsole。
 func Embed(ctx context.Context, store *webconsole.Store, httpClient *http.Client, e config.Endpoint, texts []string, prefix string) (vectors [][]float32, err error) {
 	start := time.Now()
 	defer func() { store.Call("embedding", e.Model, "", start, err) }()
@@ -168,11 +171,13 @@ func candidatesFor(rows []record, vectors [][]float32, users map[string]bool) ([
 	return out[:min(64, len(out))], nil
 }
 
+// Rank 是重排接口返回的文档下标和相关性分数。
 type Rank struct {
 	Index int
 	Score float64
 }
 
+// Rerank 调用重排接口，校验返回下标和分数，只保留不低于 cutoff 的结果。
 func Rerank(ctx context.Context, store *webconsole.Store, client *http.Client, endpoint config.Endpoint, query string, docs []string, task string, cutoff float64) (ranks []Rank, err error) {
 	start := time.Now()
 	defer func() { store.Call("rerank", endpoint.Model, "", start, err) }()
@@ -249,6 +254,7 @@ func (index *Index) rerank(ctx context.Context, items []match, queries []string,
 	return chosen[:min(40, len(chosen))]
 }
 
+// Queries 从未读消息里取最近最多 3 条有实质内容的正文作为检索查询。
 func Queries(unread []messages.Message) []string {
 	var queries []string
 	for i := len(unread) - 1; i >= 0 && len(queries) < 3; i-- {
@@ -261,6 +267,7 @@ func Queries(unread []messages.Message) []string {
 	return queries
 }
 
+// Search 根据未读消息召回相关记忆，返回格式化文本和引用到记忆 ID 的映射。
 func (index *Index) Search(ctx context.Context, unread []messages.Message, summary string) ([]string, map[string]string, error) {
 	queries := Queries(unread)
 	summary = strings.TrimSpace(summary)
@@ -290,6 +297,7 @@ func (index *Index) Search(ctx context.Context, unread []messages.Message, summa
 	return lines, refs, nil
 }
 
+// About 召回关于指定用户的个人记忆和群内共享记忆，按用户是否参与拆成两段文本。
 func (index *Index) About(ctx context.Context, user, name string) (string, string, error) {
 	queries := []string{"关于" + name + "的记忆"}
 	extra := []string{"我对" + name + "的看法", name + "做过的事", name + "的性格特点"}
@@ -315,6 +323,7 @@ func (index *Index) About(ctx context.Context, user, name string) (string, strin
 	return strings.Join(personal, "\n"), strings.Join(shared, "\n"), nil
 }
 
+// retrieve 懒加载索引、查询向量、筛选候选并重排，最后按时间衰减和关系权重调整分数。
 func (index *Index) retrieve(ctx context.Context, queries, extra []string, summary string, active, users map[string]bool) ([]match, error) {
 	index.mu.Lock()
 	if index.rows == nil {

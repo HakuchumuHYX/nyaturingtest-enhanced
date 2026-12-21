@@ -22,12 +22,14 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// Invalidate 丢弃已加载的群记忆索引，下次检索时从数据库重建。
 func (index *Index) Invalidate() {
 	index.mu.Lock()
 	index.rows = nil
 	index.mu.Unlock()
 }
 
+// DigestStats 是一次整理中各成员档案和群志的更新统计。
 type DigestStats struct {
 	Profiles       int  `json:"profiles"`
 	ProfilesFailed int  `json:"profiles_failed"`
@@ -113,6 +115,7 @@ func (index *Index) materials(ctx context.Context) (map[string]*material, error)
 	return users, rows.Err()
 }
 
+// Maintain 每日整理：汇总各成员的新记忆生成档案，再更新群志，单步失败会收集错误后继续。
 func (index *Index) Maintain(ctx context.Context, model *llm.Client, bot string) (DigestStats, error) {
 	var stats DigestStats
 	users, err := index.materials(ctx)
@@ -148,6 +151,7 @@ type chunk struct {
 	lines       []string
 }
 
+// condense 把新碎片交给模型压缩；超过单次上下文上限时按时间分段并发提炼要点再合并。
 func (index *Index) condense(ctx context.Context, model *llm.Client, rows []fragment, fields map[string]string) (gjson.Result, error) {
 	limit, points, template := 12000, prompts.GroupPoints, prompts.GroupNotes
 	if fields["user_id"] != "" {
@@ -296,6 +300,7 @@ func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user 
 	return err == nil, err
 }
 
+// PhotoText 把照片描述和拍摄日期拼成带年、月、季节的索引文本。
 func PhotoText(caption, created string) (string, error) {
 	day, err := time.Parse(time.DateOnly, created)
 	if err != nil {
@@ -305,6 +310,7 @@ func PhotoText(caption, created string) (string, error) {
 	return fmt.Sprintf("%d 年 %d 月，%s拍的。%s", day.Year(), day.Month(), season, caption), nil
 }
 
+// Fill 为记忆、表情包和照片补齐缺失或模型已变更的向量，并累计补算的记忆条数。
 func (index *Index) Fill(ctx context.Context, filled *int) error {
 	var failures []error
 	for _, table := range []string{"nyabot_memories", "nyabot_stickers", "nyabot_photos"} {

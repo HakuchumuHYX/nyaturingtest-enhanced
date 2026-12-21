@@ -1,3 +1,4 @@
+// Package external 封装外部 HTTP 服务：通用 POST 调用、联网搜索和 Open-Meteo 天气查询。
 package external
 
 import (
@@ -16,6 +17,7 @@ import (
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
+// Post 向配置的端点发送 Bearer 鉴权的 JSON POST 请求，只接受 2xx 响应并解析为 JSON。
 func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, body any) (gjson.Result, error) {
 	data, err := json.Marshal(body)
 	if err != nil {
@@ -44,6 +46,7 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 	return gjson.ParseBytes(raw), nil
 }
 
+// Search 调用联网搜索接口并整理成摘要行，同时把调用记录到 WebConsole。
 func Search(ctx context.Context, store *webconsole.Store, group string, client *http.Client, e config.Endpoint, query, question string) (results []string, err error) {
 	start := time.Now()
 	defer func() { store.Call("web_search", "search", group, start, err) }()

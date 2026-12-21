@@ -1,3 +1,4 @@
+// Package messages 解析 OneBot 事件消息，统一处理文本段落、引用、@、图片占位和消息标识。
 package messages
 
 import (
@@ -19,13 +20,16 @@ import (
 	"autochat/plugins/nyaturingtest/prompts"
 )
 
+// GroupBot 是同一账号上其他插件发出的消息使用的虚拟发送者 ID。
 const GroupBot = "group_bot"
 
+// Picture 记录消息中一张图片或表情包的地址、占位标记和是否为引用内容。
 type Picture struct {
 	URL, Unique, Marker string
 	Sticker, Quoted     bool
 }
 
+// Kind 返回图片类别对应的中文标签。
 func (p Picture) Kind() string {
 	if p.Sticker {
 		return "表情包"
@@ -33,6 +37,7 @@ func (p Picture) Kind() string {
 	return "图片"
 }
 
+// AddPicture 为图片生成唯一占位标记并登记，返回插入正文的标记。
 func (m *Message) AddPicture(data gjson.Result, quoted bool, source string) string {
 	pic := Picture{URL: data.Get("url").Str, Unique: data.Get("file_unique").String(), Sticker: data.Get("sub_type").Int() == 1, Quoted: quoted}
 	for {
@@ -45,6 +50,7 @@ func (m *Message) AddPicture(data gjson.Result, quoted bool, source string) stri
 	return pic.Marker
 }
 
+// ReplacePicture 把正文中的图片占位标记替换为最终描述；引用图片只更新完整正文。
 func (m *Message) ReplacePicture(pic Picture, text string) {
 	m.Content = strings.Replace(m.Content, pic.Marker, text, 1)
 	if !pic.Quoted {
@@ -52,6 +58,7 @@ func (m *Message) ReplacePicture(pic Picture, text string) {
 	}
 }
 
+// WithoutMarkers 返回去掉图片临时标记、改用类别占位的副本，供持久化和历史展示。
 // 临时标识只用于在线回填，重启后没有对应的描述任务。
 func (m Message) WithoutMarkers() Message {
 	for _, pic := range m.Pictures {
@@ -60,6 +67,7 @@ func (m Message) WithoutMarkers() Message {
 	return m
 }
 
+// Message 是插件内部流转和入库的统一消息结构。
 type Message struct {
 	ForwardID, ReactionID, ReactionEmoji     string
 	Reactors                                 []string
@@ -73,6 +81,7 @@ type Message struct {
 	ReplyID                                  string
 }
 
+// EnsureID 在缺少消息 ID 时按内容、时间、发送者生成稳定 UUID。
 // 与 Python message_final_id 一致，首次入队后即使内容被补写也沿用同一个 ID。
 func (m *Message) EnsureID() {
 	if m.ID != "" {
@@ -86,6 +95,7 @@ func (m *Message) EnsureID() {
 	m.ID = uuid.NewSHA1(uuid.NameSpaceDNS, []byte(key)).String()
 }
 
+// PlatformID 返回可用于 OneBot 接口的原始数字消息 ID；本地生成 ID 和动作消息返回空串。
 func (m Message) PlatformID() string {
 	id, err := strconv.ParseInt(m.ID, 10, 64)
 	if err != nil || id == 0 || m.Action() {
@@ -94,6 +104,7 @@ func (m Message) PlatformID() string {
 	return m.ID
 }
 
+// Recall 把消息替换为撤回占位，清空原文、图片和实质内容标记。
 func (m *Message) Recall(content string) {
 	m.Content = content
 	m.OwnText = ""
@@ -101,12 +112,14 @@ func (m *Message) Recall(content string) {
 	m.Pictures = nil
 }
 
+// Action 判断消息是否为通知、戳一戳、贴表情或照片提示等非真实发言。
 func (m Message) Action() bool {
 	// SQLite 只保存消息正文，照片失败通知重载后仍应排除在真实发言之外。
 	photoNote := m.User == "" && (m.Content == prompts.PhotoFailedNote || m.Content == prompts.PhotoBlockedNote)
 	return m.Notice || m.Poke || m.ReactionID != "" || photoNote
 }
 
+// Addresses 判断消息是否 @、回复或按名字/别名提到了角色。
 func (m Message) Addresses(name string, aliases []string) bool {
 	if m.Name == name || m.User == GroupBot || m.Action() || m.Forward {
 		return false
@@ -123,6 +136,7 @@ func (m Message) Addresses(name string, aliases []string) bool {
 	return false
 }
 
+// DistinctName 给与角色或“群里的bot”重名的成员附加用户 ID，避免提示词混淆。
 func DistinctName(name, id, bot string) string {
 	if name == bot || name == "群里的bot" {
 		return name + "（" + id + "）"
@@ -130,6 +144,7 @@ func DistinctName(name, id, bot string) string {
 	return name
 }
 
+// FaceName 把 QQ 表情 ID 解析为名称；数字 ID 优先按 Unicode 码点还原，其余查表。
 func FaceName(id string, faces map[string]string) string {
 	if len(id) > 3 {
 		if code, err := strconv.ParseUint(id, 10, 32); err == nil && code <= utf8.MaxRune {
@@ -169,6 +184,7 @@ func cardText(card gjson.Result) string {
 	return "[卡片: " + prompts.Limit(text, 120) + "]"
 }
 
+// SegmentText 把单个 OneBot 消息段转换为提示词中展示的文本占位。
 func SegmentText(kind string, data gjson.Result, faces map[string]string) string {
 	switch kind {
 	case "text":
@@ -202,6 +218,7 @@ func SegmentText(kind string, data gjson.Result, faces map[string]string) string
 	return ""
 }
 
+// Segments 读取事件的段数组；字符串格式（CQ 码）会先解析为段结构。
 func Segments(event gjson.Result) []gjson.Result {
 	segments := event.Get("message")
 	if segments.Type == gjson.String {
@@ -232,6 +249,7 @@ func autoAt(segments []gjson.Result, reply int, self string) int {
 	return -1
 }
 
+// Read 把 OneBot 消息事件解析为 Message，处理引用原文、@、图片占位、合并转发和发言实质判定。
 func Read(event gjson.Result, botName string, segments []gjson.Result, faces, names map[string]string, original Message) Message {
 	m := Message{ID: event.Get("message_id").String(), User: event.Get("user_id").String(), Time: time.Now(), Mentions: map[string]string{}}
 	self := event.Get("self_id").String()

@@ -148,6 +148,7 @@ func candidates(raw gjson.Result, batch []messages.Message, bot string, refs, kn
 	return out
 }
 
+// Blob 把 float32 向量编码成小端 BLOB；空向量返回 nil。
 func Blob(v []float32) []byte {
 	if len(v) == 0 {
 		return nil
@@ -159,6 +160,8 @@ func Blob(v []float32) []byte {
 	return data
 }
 
+// Save 补齐候选记忆的向量，并在同一事务里执行可选回调、替换旧记忆和写入新记忆。
+// 向量请求失败时仍保存记忆，向量留待每日维护补算。
 func (index *Index) Save(ctx context.Context, items []candidate, batch []messages.Message, update func(*sql.Tx) error) error {
 	texts := make([]string, len(items))
 	for i, item := range items {
@@ -236,6 +239,7 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 	return err
 }
 
+// Correct 把观察者给出的更正转换为新记忆并替换被更正的旧记忆。
 func (index *Index) Correct(ctx context.Context, feedback gjson.Result, batch []messages.Message, bot string, refs, known map[string]string) error {
 	items := candidates(feedback.Get("corrections"), batch, bot, refs, known, false)
 	if len(items) == 0 {
@@ -283,6 +287,7 @@ func (index *Index) memberProfiles(ctx context.Context, batch []messages.Message
 	return profiles, nil
 }
 
+// Digest 按 episodes_until 分批整理新消息为事实碎片、共同经历和待办事项，并推进整理进度。
 func (index *Index) Digest(ctx context.Context, client *llm.Client, bot, notes string) error {
 	var after string
 	if err := index.DB.QueryRowContext(ctx, `SELECT coalesce(episodes_until,'') FROM nyabot_sessions WHERE id=?`, index.Group).Scan(&after); err != nil {

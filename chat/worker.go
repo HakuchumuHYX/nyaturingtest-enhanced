@@ -26,6 +26,7 @@ import (
 
 var messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
 
+// decide 根据被叫、对话延续、戳一戳和节奏决定本轮是否看群，以及需要的发言意愿门槛。
 func (s *Session) decide(unread []messages.Message, now time.Time, state storage.State) (string, float64, time.Duration) {
 	conversation, poke := false, false
 	for _, m := range unread {
@@ -191,6 +192,7 @@ func unreadStart(history []messages.Message, read time.Time) int {
 	return start
 }
 
+// process 执行一次看群流程：判断离开或爬楼、请求观察者、更新状态、决定是否发言并分发回复。
 func (s *Session) process(history, incoming []messages.Message, self int64) time.Duration {
 	state := s.Snapshot()
 	now := time.Now()
@@ -536,6 +538,7 @@ func (s *Session) preparePhoto(item reply, album map[string]images.Media) (image
 	return photo, err
 }
 
+// dispatch 按顺序发送回复，每条之间模拟打字停顿；发送失败或会话结束时回收未发出的媒体。
 func (s *Session) dispatch(self int64, replies []reply, history []messages.Message, album map[string]images.Media) {
 	type part struct {
 		text  string

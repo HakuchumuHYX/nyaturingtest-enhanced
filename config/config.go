@@ -1,3 +1,4 @@
+// Package config 加载并校验插件配置与角色预设。
 package config
 
 import (
@@ -11,10 +12,16 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// PresetDir 是角色预设目录，相对进程工作目录解析。
 const PresetDir = "config/nyaturingtest/nya_presets"
+
+// BackupDir 是自动备份输出目录，相对进程工作目录解析。
 const BackupDir = "data/nyaturingtest_backups"
+
+// CacheDir 是图片缓存目录，相对进程工作目录解析。
 const CacheDir = "cache/nyaturingtest/image_cache"
 
+// Endpoint 描述一个模型或外部服务的地址、密钥和超时等参数。
 type Endpoint struct {
 	Key           string `json:"api_key"`
 	URL           string `json:"base_url"`
@@ -25,8 +32,10 @@ type Endpoint struct {
 	Timeout       float64
 }
 
+// Duration 返回端点配置的请求超时时间。
 func (e Endpoint) Duration() time.Duration { return time.Duration(e.Timeout * float64(time.Second)) }
 
+// Settings 是插件配置文件映射后的完整运行配置。
 type Settings struct {
 	Chat, Feedback, Background, Embedding Endpoint
 	Search                                Endpoint `json:"web_search"`
@@ -59,6 +68,7 @@ func path(key, fallback string) string {
 	return value
 }
 
+// Load 读取配置文件（可用 NYATURINGTEST_CONFIG_FILE 指定），填充默认值并校验必填项。
 func Load() (*Settings, error) {
 	file := path("NYATURINGTEST_CONFIG_FILE", "plugins/nyaturingtest/config.json")
 	data, err := os.ReadFile(file)
@@ -105,6 +115,7 @@ func Load() (*Settings, error) {
 	return s, nil
 }
 
+// Preset 是单个角色预设文件的内容，包括初始设定、外观和参考图。
 type Preset struct {
 	Name, Seed, Appearance, Portrait string
 	AsOf                             string `json:"as_of"`
@@ -113,6 +124,7 @@ type Preset struct {
 	Hidden                           bool
 }
 
+// Presets 扫描预设目录并加载所有合法预设，按文件名建立索引。
 func Presets() map[string]Preset {
 	result := make(map[string]Preset)
 	files, err := filepath.Glob(filepath.Join(PresetDir, "*.json"))

@@ -1,3 +1,4 @@
+// Package images 管理群聊图片与表情包：下载缓存、看图描述、表情包收录、相册检索和生图。
 package images
 
 import (
@@ -27,6 +28,7 @@ type choice struct {
 	Vector                          []byte
 }
 
+// Block 把表情包加入黑名单、清空索引并删除已存文件和描述缓存；返回值表示之前是否在库里。
 func (l *Library) Block(digest string) (bool, error) {
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
@@ -74,6 +76,7 @@ func (l *Library) cleanup(digest, ext string, sticker bool) error {
 	return nil
 }
 
+// DeletePhoto 根据群消息里的 [图片: 描述] 标记删除本群相册中最近发送的对应照片。
 func (l *Library) DeletePhoto(group, content string) (bool, error) {
 	caption, ok := strings.CutPrefix(content, "[图片: ")
 	if !ok {
@@ -199,6 +202,7 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 	return matches, nil
 }
 
+// Sticker 按标签（可选结合向量相似度）挑选表情包，在靠前的候选里优先选最久未发送的。
 func (l *Library) Sticker(ctx context.Context, tag, want string) (Media, error) {
 	var queries []string
 	if want != "" {
@@ -213,6 +217,7 @@ func (l *Library) Sticker(ctx context.Context, tag, want string) (Media, error) 
 	return pick.Media, err
 }
 
+// AlbumItem 是提供给模型挑选旧照的相册条目。
 type AlbumItem struct {
 	Ref      string `json:"ref"`
 	Taken    string `json:"taken"`
@@ -220,6 +225,7 @@ type AlbumItem struct {
 	Caption  string `json:"caption"`
 }
 
+// Album 检索与当前话题相关的旧照片，经重排后返回最多 3 条候选及引用编号映射。
 func (l *Library) Album(ctx context.Context, preset string, queries []string) ([]AlbumItem, map[string]Media, error) {
 	items := []AlbumItem{}
 	choices, err := l.selectMedia(ctx, preset, queries, false)
@@ -253,6 +259,7 @@ func (l *Library) Album(ctx context.Context, preset string, queries []string) ([
 	return items, refs, nil
 }
 
+// Prune 清理过期相册照片（180 天未发送）或过期表情包（长期未使用），并删除无引用的文件。
 func (l *Library) Prune(sticker bool) error {
 	now := time.Now()
 	query := `DELETE FROM nyabot_photos WHERE last_sent_at<? RETURNING digest,'jpg'`

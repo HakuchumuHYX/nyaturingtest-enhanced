@@ -1,3 +1,4 @@
+// Package cards 生成聊天和命令用到的图片卡片：填充内嵌 HTML 模板，再由无头 Chromium 截图。
 package cards
 
 import (
@@ -36,6 +37,7 @@ var pages embed.FS
 
 var field = regexp.MustCompile(`\{\{[a-z_]+\}\}`)
 
+// Usage 是某个模型在一段时间内的 Token 用量。
 type Usage struct {
 	Model                    string
 	Input, Output, Reasoning int64
@@ -63,6 +65,7 @@ func compact(n int64) string {
 	return number + unit
 }
 
+// TokenStats 生成 Token 统计卡片的 HTML 区块和渲染失败时的纯文本摘要。
 func TokenStats(views map[string][]Usage) (string, string) {
 	var body strings.Builder
 	var summary []string
@@ -115,6 +118,7 @@ func TokenStats(views map[string][]Usage) (string, string) {
 	return body.String(), "Token 统计\n" + cmp.Or(strings.Join(summary, "\n"), "今日暂无")
 }
 
+// Impression 是记忆查询生成印象卡片所需的数据。
 type Impression struct {
 	Name, Bot, Headline, Text, Recent, Relation string
 	Tags, Memories                              []string
@@ -122,6 +126,7 @@ type Impression struct {
 	First                                       time.Time
 }
 
+// Fallback 返回印象卡片无法渲染截图时发送的文本版。
 func (p Impression) Fallback() string {
 	lines := []string{"=== " + p.Name + " 的印象档案 ===", "", "「" + p.Headline + "」", p.Text}
 	if len(p.Memories) > 0 {
@@ -137,6 +142,7 @@ func (p Impression) Fallback() string {
 	return strings.Join(lines, "\n")
 }
 
+// Fields 把印象数据转换为 HTML 模板字段，按关系设置高亮色并内嵌头像。
 func (p Impression) Fields(now time.Time, avatar []byte) map[string]string {
 	colors := map[string]string{
 		"很讨厌":     "#cfcfd4",
@@ -218,6 +224,7 @@ func recentEvents(lines []string) (string, error) {
 	return b.String(), nil
 }
 
+// Notes 把群志原文按小节解析为群志卡片的模板字段。
 func Notes(name, text string, updated time.Time) (map[string]string, error) {
 	date := ""
 	if !updated.IsZero() {
@@ -365,6 +372,7 @@ func personaText(text string, group bool) string {
 	return b.String()
 }
 
+// Change 是人生线或群层的一次成长改动记录。
 type Change struct {
 	Day         time.Time
 	Scope, Text string
@@ -377,6 +385,7 @@ func (c Change) label() string {
 	return "本群"
 }
 
+// Persona 生成人设卡片字段和纯文本备用内容，包含人生线、群层、日记、改动和成长尺。
 func Persona(name, since, life, group, groupName string, history []Change, diary []string, now time.Time) (map[string]string, string, error) {
 	recent := history[:min(4, len(history))]
 	diary = diary[max(0, len(diary)-3):]
@@ -436,6 +445,7 @@ func ruler(values map[string]string, history []Change, start, now time.Time) str
 	return b.String()
 }
 
+// GroupView 是状态卡片中本群视角的信息。
 type GroupView struct {
 	Name, Mood, Summary string
 	Unread              int
@@ -497,6 +507,7 @@ func nowHTML(activity string, start, until, now time.Time) string {
 </section>`, activity, progress*100, start.Format("15:04"), label, end)
 }
 
+// Status 生成状态卡片的模板字段，包括今天的时间线、当前活动进度和本群信息。
 func Status(name string, group GroupView, segments []gjson.Result, until time.Time, calls int, plan string, now time.Time) map[string]string {
 	fields := map[string]string{
 		"owner":        escape(name + " 的手机"),
@@ -640,6 +651,7 @@ func baseColor(img *image.NRGBA) string {
 	return fmt.Sprintf("#%02x%02x%02x", result[0], result[1], result[2])
 }
 
+// Wallpaper 把相册照片裁切缩放到状态卡片背景，计算底色并把图片内嵌到字段中。
 func Wallpaper(path string, fields map[string]string) error {
 	img, err := imaging.Open(path)
 	if err != nil {
@@ -725,6 +737,7 @@ func (b *sharedBrowser) release() {
 	}
 }
 
+// Render 用内嵌模板和字段生成 HTML，并截图为图片返回；同一时刻的并发渲染共用一个 Chromium。
 func Render(ctx context.Context, browserPath, page string, values map[string]string) ([]byte, error) {
 	source, err := pages.ReadFile(page + ".html")
 	if err != nil {

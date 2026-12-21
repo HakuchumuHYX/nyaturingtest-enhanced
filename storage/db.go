@@ -1,3 +1,4 @@
+// Package storage 封装 SQLite 持久化：数据库初始化、事务、会话状态、消息历史和 Token 用量。
 package storage
 
 import (
@@ -17,10 +18,13 @@ import (
 //go:embed schema.sql
 var schema string
 
+// Layout 是数据库中时间字符串的固定格式。
 const Layout = "2006-01-02 15:04:05.000000"
 
+// Stamp 把时间转换为本地时区的数据库时间字符串。
 func Stamp(t time.Time) string { return t.Local().Format(Layout) }
 
+// Open 打开或创建数据目录下的 nyabot.sqlite，应用 WAL 和外键配置并执行内嵌建表脚本。
 func Open(dir string) (*sql.DB, error) {
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return nil, err
@@ -49,6 +53,7 @@ func Open(dir string) (*sql.DB, error) {
 	return db, nil
 }
 
+// Write 在事务中执行 fn，成功提交，失败回滚并记录回滚错误。
 func Write(db *sql.DB, fn func(*sql.Tx) error) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -65,11 +70,13 @@ func Write(db *sql.DB, fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
+// Usage 是一次模型调用的 Token 用量明细。
 type Usage struct {
 	Prompt, Completion, Hit, Reasoning int64
 	Finish                             string
 }
 
+// RecordUsage 在同一事务里写入单次调用明细并累加当日按群、按模型的用量汇总。
 func RecordUsage(db *sql.DB, group, model string, u Usage) error {
 	now := time.Now()
 	miss := u.Prompt - u.Hit

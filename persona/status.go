@@ -24,12 +24,14 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// Status 是某个人设的日程与生活状态快照：时间线、睡眠、日记和每日动态。
 type Status struct {
 	Timeline, Nights, Diary, Feed gjson.Result
 	Until                         time.Time
 	Plan, DiaryUntil              string
 }
 
+// Current 返回时间线最后一段（当前正在进行的活动）。
 func (s Status) Current() gjson.Result {
 	segments := s.Timeline.Array()
 	if len(segments) == 0 {
@@ -46,6 +48,7 @@ func moment(value string) time.Time {
 	return t
 }
 
+// SourceTag 把状态来源转换为展示给群友的标签，未知来源返回空串。
 func SourceTag(source string) string {
 	switch source {
 	case "called":
@@ -78,6 +81,7 @@ func segmentLine(seg gjson.Result, end time.Time, previous gjson.Result) string 
 	return text
 }
 
+// StatusText 生成供 status 命令展示的当前活动、打算、被叫次数和今天最近几段。
 func (s Status) StatusText(calls int) string {
 	if len(s.Timeline.Array()) == 0 {
 		return "现在：还没定"
@@ -103,6 +107,7 @@ func (s Status) StatusText(calls int) string {
 	return strings.Join(lines, "\n")
 }
 
+// DescribeNow 描述当前活动；如果上次看群后刚结束了一段离开状态，会一并说明。
 func (s Status) DescribeNow(last time.Time) string {
 	segments := s.Timeline.Array()
 	if len(segments) == 0 {
@@ -129,6 +134,7 @@ func datedLine(row gjson.Result) string {
 	return day + " " + row.Get("text").Str
 }
 
+// Today 返回今天醒来（或零点）以后的时间线片段。
 func (s Status) Today() []gjson.Result {
 	now := time.Now()
 	since := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
@@ -146,6 +152,7 @@ func (s Status) Today() []gjson.Result {
 	return segments
 }
 
+// ChatDiary 返回聊天时展示给模型的日记：最近两篇，以及 since 之后的新日记。
 func (s Status) ChatDiary(since string) []string {
 	entries := s.Diary.Array()
 	lines := []string{}
@@ -157,6 +164,7 @@ func (s Status) ChatDiary(since string) []string {
 	return lines
 }
 
+// Lines 返回格式化后的今日时间线段落和全部日记行。
 func (s Status) Lines() (today, diary []string) {
 	today, diary = []string{}, []string{}
 	segments := s.Today()
@@ -227,6 +235,7 @@ func (s Status) nightLines() string {
 	return strings.Join(lines, "\n")
 }
 
+// Load 读取指定预设的状态记录；尚未初始化时返回零值 Status。
 func Load(db *sql.DB, preset string) (Status, error) {
 	var s Status
 	var timeline, until, nights, diary, feed string
@@ -246,6 +255,7 @@ func Load(db *sql.DB, preset string) (Status, error) {
 	return s, err
 }
 
+// Timeline 负责按预设推进日程状态，并串行化同一预设的模型决策。
 type Timeline struct {
 	HTTP    *http.Client
 	Search  config.Endpoint
@@ -289,8 +299,10 @@ type callsState struct {
 	last     time.Time
 }
 
+// Wait 等待所有后台状态刷新任务结束。
 func (t *Timeline) Wait() { t.tasks.Wait() }
 
+// CallCount 返回该预设放下手机以来累计记录的被叫次数。
 func (t *Timeline) CallCount(preset string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -313,6 +325,7 @@ func (t *Timeline) callsFor(preset string) *callsState {
 	return t.calls[preset]
 }
 
+// NoteCalls 登记角色离开时收到的呼叫，并按 10 分钟间隔在后台尝试叫醒。
 func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []string) {
 	c := t.callsFor(state.Preset)
 	t.mu.Lock()
@@ -349,6 +362,7 @@ func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []st
 	})
 }
 
+// Decide 在时段到期（called 为假）或有人呼叫（called 为真）时向模型请求下一段状态并保存。
 func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.Preset, called bool) error {
 	c := t.callsFor(state.Preset)
 	c.decision.Lock()
@@ -414,6 +428,7 @@ func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.
 	return t.Apply(ctx, state.Preset, status, result, source)
 }
 
+// Apply 校验并追加一段新状态，更新睡眠记录；若共享状态在模型请求期间已变化则放弃写入，离开状态切换时唤醒群会话。
 func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gjson.Result, source string) error {
 	wake := false
 	defer func() {

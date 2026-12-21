@@ -11,9 +11,10 @@ import (
 	"autochat/plugins/nyaturingtest/messages"
 )
 
-// m 是消息表别名。贴表情和戳一戳只记动作，表情包仍算发言。
+// SpeechFilter 过滤掉贴表情和戳一戳等动作消息；m 是消息表别名。贴表情和戳一戳只记动作，表情包仍算发言。
 const SpeechFilter = `m.content NOT LIKE '[戳一戳: %' AND m.content NOT LIKE '[给%贴了表情:%'`
 
+// State 是一个群会话持久化的状态快照。
 type State struct {
 	Preset, Summary, Notes        string
 	Life, Layer                   string
@@ -21,6 +22,7 @@ type State struct {
 	Mood                          [3]float64
 }
 
+// ParseTime 解析数据库时间字符串，空值返回零时间。
 func ParseTime(value string) (time.Time, error) {
 	if value == "" {
 		return time.Time{}, nil
@@ -33,6 +35,7 @@ type sessionReader interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
 
+// Load 读取群会话状态，并关联当前预设的人生线和群层文本。
 func Load(db sessionReader, group string) (State, error) {
 	var s State
 	var read, climbed, spoke, updated string
@@ -55,6 +58,7 @@ func Load(db sessionReader, group string) (State, error) {
 	return s, nil
 }
 
+// Enable 在事务中启用群或切换预设，并跳过该预设不在本群期间的其他群层日期。
 func Enable(tx *sql.Tx, group, preset string) error {
 	// 切回旧预设时，跳过其他预设在这个群里生活的日期。
 	yesterday := time.Now().AddDate(0, 0, -1).Format(time.DateOnly)
@@ -75,6 +79,7 @@ func Enable(tx *sql.Tx, group, preset string) error {
 	return err
 }
 
+// Reset 在事务中清空群记忆、画像、历史消息、群层和待办，并把会话状态恢复为初始值。
 func Reset(tx *sql.Tx, group string) error {
 	for _, table := range []string{"memories", "user_profiles", "global_messages", "persona_group", "threads"} {
 		if _, err := tx.Exec("DELETE FROM nyabot_"+table+" WHERE session_id=?", group); err != nil {
@@ -87,6 +92,7 @@ func Reset(tx *sql.Tx, group string) error {
 	return err
 }
 
+// SaveMessage 按 (session_id, msg_id) 插入或更新全局消息记录。
 func SaveMessage(db *sql.DB, group string, m messages.Message) error {
 	_, err := db.Exec(`INSERT INTO nyabot_global_messages(session_id,msg_id,user_id,user_name,content,time,to_me)
 		VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id,msg_id) DO UPDATE SET
@@ -95,6 +101,7 @@ func SaveMessage(db *sql.DB, group string, m messages.Message) error {
 	return err
 }
 
+// History 读取指定时间之前最近的 limit 条消息，按时间正序返回。
 func History(db sessionReader, group string, before time.Time, limit int) ([]messages.Message, error) {
 	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time<? ORDER BY time DESC,id DESC LIMIT ?`, group, Stamp(before), limit)
@@ -106,6 +113,7 @@ func History(db sessionReader, group string, before time.Time, limit int) ([]mes
 	return items, err
 }
 
+// Missed 统计 after 到 before 之间错过的消息数，并预取最近五次呼叫。
 // 爬楼只预取条数和最近五次呼叫，正文等每批实际处理时再读。
 func Missed(ctx context.Context, db *sql.DB, group string, after, before, read time.Time) (int, []messages.Message, error) {
 	var count int
@@ -128,6 +136,7 @@ func Missed(ctx context.Context, db *sql.DB, group string, after, before, read t
 	return count, calls, err
 }
 
+// MessageBatch 按时间正序读取一段消息，可限制条数和总字符数，但不拆开同一时刻的消息。
 func MessageBatch(ctx context.Context, db *sql.DB, group, after, before string, limit, chars int) ([]messages.Message, error) {
 	query := `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time>?`
@@ -172,6 +181,7 @@ func readMessages(rows *sql.Rows, limit, chars int) ([]messages.Message, error) 
 	return out, rows.Err()
 }
 
+// Original 从全局消息表读取原始消息内容；找不到时返回 false。
 func Original(db *sql.DB, group, id string) (messages.Message, bool, error) {
 	var m messages.Message
 	err := db.QueryRow(`SELECT user_id,user_name,content FROM nyabot_global_messages WHERE session_id=? AND msg_id=?`, group, id).

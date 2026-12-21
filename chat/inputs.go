@@ -17,6 +17,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// Mood 把沉淀后的心情三维度转换为给模型或群友看的文字描述。
 func Mood(state storage.State, human bool) string {
 	m := settle(state, time.Now())
 	tier := func(value, high, low float64) int {
@@ -47,6 +48,7 @@ func Mood(state storage.State, human bool) string {
 	return strings.Join(parts, sep)
 }
 
+// InvalidateGroupInfo 清空群信息缓存，下次看群时重新拉取群名和人数。
 func (s *Session) InvalidateGroupInfo() {
 	s.mu.Lock()
 	defer s.mu.Unlock()

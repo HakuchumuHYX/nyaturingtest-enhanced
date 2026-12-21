@@ -36,6 +36,7 @@ func relation(level int) int {
 	}
 }
 
+// QuerySlot 为记忆查询分配冷却名额；返回剩余等待时间，0 表示本次可以执行。
 func (s *Session) QuerySlot(user string) time.Duration {
 	s.queryMu.Lock()
 	defer s.queryMu.Unlock()
@@ -48,6 +49,7 @@ func (s *Session) QuerySlot(user string) time.Duration {
 	return 0
 }
 
+// Impression 汇总用户档案、最近发言和记忆召回，生成印象卡片的内容；没有记录时返回 nil。
 func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 	state := s.Snapshot()
 	var summary string
