@@ -4,7 +4,8 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/../../.."
 export PATH="/usr/local/go/bin:$PATH" GOTOOLCHAIN=local GOWORK=off
 module=github.com/6tail/lunar-go
-binary=hakubot-autochat
+name=autochat
+binary=bin/$name
 
 log() {
     printf '[calendar] %s\n' "$*"
@@ -20,7 +21,7 @@ cleanup() {
     trap - EXIT TERM INT
     if [[ -n $work ]]; then
         # 二进制最后发布。若之前中断，恢复已替换的模块文件。
-        if [[ -e $work/ready && -e $work/$binary ]]; then
+        if [[ -e $work/ready && -e $work/$name ]]; then
             for file in go.mod go.sum; do
                 if [[ ! $file -ef $work/original.$file ]]; then
                     mv -f -- "$work/original.$file" "$file"
@@ -62,8 +63,8 @@ done
 mod=$work/go.mod
 go mod edit -modfile="$mod" -require="$module@$latest"
 go mod download -modfile="$mod" "$module"
-go build -buildvcs=false -mod=readonly -modfile="$mod" -o "$work/$binary" ./cmd/autochat
-if [[ $(version "$work/$binary") != "$latest" ]]; then
+go build -buildvcs=false -mod=readonly -modfile="$mod" -o "$work/$name" ./cmd/autochat
+if [[ $(version "$work/$name") != "$latest" ]]; then
     log '编译产物中的日历版本与目标不符'
     exit 1
 fi
@@ -72,7 +73,7 @@ dependencies() {
     go version -m "$1" | awk -v module="$module" '$1 == "dep" && $2 != module {print $2, $3, $4}'
 }
 dependencies "./$binary" > "$work/current.deps"
-dependencies "$work/$binary" > "$work/new.deps"
+dependencies "$work/$name" > "$work/new.deps"
 if ! cmp -s "$work/current.deps" "$work/new.deps"; then
     log '其他依赖发生变化，取消升级'
     exit 1
@@ -80,5 +81,6 @@ fi
 touch "$work/ready"
 mv -f -- "$work/go.sum" go.sum
 mv -f -- "$mod" go.mod
-mv -f -- "$work/$binary" "$binary"
+mkdir -p -- bin
+mv -f -- "$work/$name" "$binary"
 log "已更新至 $latest，耗时 ${SECONDS} 秒"

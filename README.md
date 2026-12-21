@@ -110,7 +110,7 @@
 先要有一个能跑起来的宿主项目，并在宿主的 `config/config.json` 里把自己的 QQ 号写进 `super_users`：
 除了查询记忆，管理命令都只有超级用户能用。
 
-1. 在项目根目录编译并启动宿主：`go build -buildvcs=false -o autochat ./cmd/autochat`，然后运行 `./autochat`。
+1. 在项目根目录编译并启动宿主：`mkdir -p bin && go build -buildvcs=false -o bin/autochat ./cmd/autochat`，然后运行 `./bin/autochat`。
 2. 复制 `plugins/nyaturingtest/config.example.json` 为同目录的 `config.json`，至少填好 `chat`、`feedback`、`background` 三个模型和
    `embedding`、`rerank` 两个检索模型（示例是硅基流动，换别家或本地的也行）。
    三个对话模型可以填同一个，其余的先留着示例值或留空，见[配置](#配置)。
@@ -126,6 +126,7 @@ Go 1.26。配置、预设、数据、备份和缓存都相对进程工作目录�
 ```text
 <项目根目录>/
 ├── go.mod、go.sum                     宿主和全部插件共用
+├── bin/autochat                       编译产物
 ├── cmd/autochat/                      宿主入口
 ├── plugins/nyaturingtest/             本仓库，config.json 也放这里
 ├── config/config.json                 宿主监听地址、令牌和超级用户
@@ -148,7 +149,8 @@ go 1.26.0
 编译命令在项目根目录执行。上层目录若存在其他 Git 仓库，Go 会探测其版本信息，因此构建时使用 `-buildvcs=false`：
 
 ```bash
-go build -buildvcs=false -o autochat ./cmd/autochat
+mkdir -p bin
+go build -buildvcs=false -o bin/autochat ./cmd/autochat
 ```
 
 `go.sum` 由 `go.mod` 和源码依赖生成，不需要手工维护。新增依赖或 `go.sum` 缺失时，在项目根目录执行：
@@ -168,7 +170,7 @@ go mod tidy
 
 **节假日日历自动更新。** 法定节假日和调休由 `github.com/6tail/lunar-go` 判断，用在时间描述、日记里的未来几天，
 以及冷场开话题挑工作日还是休息日的时段。上游会随每年放假安排发新版，`tools/update-calendar.sh` 在启动前检查并只更新这一项依赖、重新编译二进制；失败则保留现有程序继续启动。
-`tools/hakubot-autochat.service` 是 systemd 服务示例，已把启动前脚本指向本目录的副本，部署时按实际路径和二进制名调整。
+`tools/autochat.service` 是 systemd 服务示例，已把启动前脚本指向本目录的副本，部署时按实际路径调整。
 
 **图片卡片可选。** 查询记忆、群志、`persona`、`status`、`token统计` 发的图都是网页截图，由内置 chromedp 调用本机 Chromium，
 需要系统字体 Noto Serif CJK SC、Noto Sans CJK SC 和 LXGW WenKai（Debian 系可装 `fonts-noto-cjk` 等）。
@@ -312,7 +314,7 @@ go mod tidy
 
 ## 日志
 
-插件使用宿主进程的标准日志输出，部署为 systemd 服务时重定向到 `output.log`（见 `tools/hakubot-autochat.service`）。
+插件使用宿主进程的标准日志输出，部署为 systemd 服务时重定向到 `output.log`（见 `tools/autochat.service`）。
 每次看群都会记一条 `speak_decision group=<群号> trigger=<触发方式> speak=<是否发言>`，发出的消息、模型调用失败、整理和备份错误也会记日志；
 警告和错误同时写入 WebConsole 库（配置了 `webconsole_db` 时）。
 
