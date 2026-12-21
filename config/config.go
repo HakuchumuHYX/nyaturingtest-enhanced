@@ -3,11 +3,12 @@ package config
 import (
 	"encoding/json"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 const PresetDir = "config/nyaturingtest/nya_presets"
@@ -116,7 +117,7 @@ func Presets() map[string]Preset {
 	result := make(map[string]Preset)
 	files, err := filepath.Glob(filepath.Join(PresetDir, "*.json"))
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("扫描预设目录失败")
 		return result
 	}
 	for _, file := range files {
@@ -129,11 +130,11 @@ func Presets() map[string]Preset {
 			err = json.Unmarshal(data, &p)
 		}
 		if err != nil {
-			log.Printf("预设 %s: %v", file, err)
+			log.Warn().Err(err).Str("file", file).Msg("预设加载失败")
 			continue
 		}
 		if p.Seed == nil || p.Name == "" || p.AsOf == "" || p.Profile == nil || p.BottomLines == nil {
-			log.Printf("预设 %s 缺少必填字段", file)
+			log.Warn().Str("file", file).Msg("预设缺少必填字段")
 			continue
 		}
 		p.Preset.Seed = *p.Seed

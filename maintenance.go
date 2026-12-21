@@ -2,12 +2,13 @@ package nyaturingtest
 
 import (
 	"encoding/json"
-	"log"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/rs/zerolog/log"
 
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/memory"
@@ -26,7 +27,7 @@ func (p *Plugin) maintain() {
 	personaStats := map[string]*persona.GrowthStats{}
 	record := func(err error) {
 		if err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("定时维护失败")
 			p.Store.Diagnostic("ERROR", err.Error())
 			failures = append(failures, err.Error())
 		}
@@ -83,7 +84,7 @@ func (p *Plugin) maintain() {
 		"memories": map[string]any{"deleted": deleted, "filled": filled, "pending": pending},
 	})
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("序列化维护结果失败")
 		return
 	}
 	p.Store.Record(`INSERT INTO autochat_maintenance_runs(started_at_ms,finished_at_ms,status,detail_json)

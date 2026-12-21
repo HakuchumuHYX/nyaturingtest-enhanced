@@ -7,13 +7,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rs/zerolog/log"
 
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/storage"
@@ -48,7 +49,7 @@ func (l *Library) Block(digest string) (bool, error) {
 
 func remove(path string) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		log.Print(err)
+		log.Warn().Err(err).Msg("删除文件失败")
 	}
 }
 
@@ -99,7 +100,7 @@ func (l *Library) DeletePhoto(group, content string) (bool, error) {
 func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string) {
 	vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, l.Settings.Embedding, []string{text}, "")
 	if err != nil {
-		log.Printf("媒体向量待补算: %v", err)
+		log.Warn().Err(err).Msg("媒体向量待补算")
 		return nil, ""
 	}
 	return memory.Blob(vectors[0]), l.Settings.Embedding.Model
@@ -177,7 +178,7 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 		if !sticker {
 			return nil, err
 		}
-		log.Print(err)
+		log.Warn().Err(err).Msg("图片向量计算失败")
 		return matches, nil
 	}
 	matches = scored

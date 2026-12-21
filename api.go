@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	zero "github.com/wdvxdr1123/ZeroBot"
 
 	"autochat/plugins/nyaturingtest/chat"
@@ -51,14 +51,14 @@ func (p *Plugin) serve() error {
 			}
 			w.WriteHeader(status)
 			if err := json.NewEncoder(w).Encode(data); err != nil {
-				log.Print(err)
+				log.Error().Err(err).Msg("写入 API 响应失败")
 			}
 		})
 	}
 	p.api = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := p.api.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Print(err)
+			log.Error().Err(err).Msg("WebConsole API 服务异常")
 		}
 	}()
 	return nil
@@ -360,7 +360,7 @@ func isoMillis(stamp string) any {
 	}
 	t, err := storage.ParseTime(strings.Replace(stamp, "T", " ", 1))
 	if err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("解析时间失败")
 		return nil
 	}
 	return t.UnixMilli()

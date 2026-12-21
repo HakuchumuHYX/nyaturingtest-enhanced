@@ -3,11 +3,11 @@ package chat
 import (
 	"database/sql"
 	"fmt"
-	"log"
 	"math/rand/v2"
 	"slices"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/external"
@@ -53,7 +53,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 		if err != nil {
 			outcome = "failed"
 		}
-		log.Printf("initiative group=%s outcome=%s", s.ID, outcome)
+		log.Info().Str("group", s.ID).Str("outcome", outcome).Msg("initiative")
 	}()
 	recent := history[max(0, len(history)-20):]
 	fields := s.inputs(state, recent, nil, now)

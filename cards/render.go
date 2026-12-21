@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"image"
 	"image/jpeg"
-	"log"
 	"math"
 	"net/http"
 	"path/filepath"
@@ -23,6 +22,7 @@ import (
 
 	"github.com/chromedp/chromedp"
 	"github.com/disintegration/imaging"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -521,7 +521,7 @@ func Status(name string, group GroupView, segments []gjson.Result, until time.Ti
 		city := seg.Get("city").Str
 		start, err := time.ParseInLocation("2006-01-02T15:04:05", seg.Get("start").Str, time.Local)
 		if err != nil {
-			log.Print(err)
+			log.Warn().Err(err).Msg("解析日程开始时间失败")
 			continue
 		}
 		activity := escape(seg.Get("doing").Str)

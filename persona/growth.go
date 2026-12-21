@@ -6,12 +6,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -283,7 +283,7 @@ func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, bat
 	if err != nil {
 		return "", err
 	}
-	log.Printf("daily_material chunks=%d", len(chunks))
+	log.Info().Int("chunks", len(chunks)).Msg("daily_material")
 	fixed := extract
 	previousSize := 0
 	for round := 1; ; round++ {
@@ -365,7 +365,7 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 	material := strings.Join(rendered, "\n")
 	chars := utf8.RuneCountInString(material)
 	defer func() {
-		log.Printf("daily_material day=%s messages=%d chars=%d elapsed_ms=%d", date, len(batch), chars, time.Since(start).Milliseconds())
+		log.Info().Str("day", date).Int("messages", len(batch)).Int("chars", chars).Int64("elapsed_ms", time.Since(start).Milliseconds()).Msg("daily_material")
 	}()
 	var joined string
 	if err := t.DB.QueryRow(`SELECT coalesce(substr(min(first_interaction_at),1,10),?) FROM nyabot_user_profiles WHERE session_id=?`, day.Format(time.DateOnly), l.ID).Scan(&joined); err != nil {
@@ -400,7 +400,7 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 			return err
 		}
 	} else {
-		log.Print("daily_material chunks=1 direct=true")
+		log.Info().Int("chunks", 1).Bool("direct", true).Msg("daily_material")
 	}
 	fields["material"] = material
 	prompt := prompts.Render(prompts.PersonaGroup, fields)

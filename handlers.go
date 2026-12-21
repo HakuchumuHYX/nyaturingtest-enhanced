@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"log"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/rs/zerolog/log"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 	"golang.org/x/text/cases"
@@ -221,7 +221,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		if cmd == "backup_data" {
 			ctx.Send("开始手动备份 NyaTuringTest 数据，请稍候...")
 			if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
-				log.Print(err)
+				log.Error().Err(err).Msg("手动备份失败")
 				p.Store.Diagnostic("ERROR", err.Error())
 				ctx.Send("备份失败，请检查日志和数据目录。")
 			} else {
@@ -243,7 +243,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		}
 		response, err := p.command(group, cmd, rest)
 		if err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("执行管理命令失败")
 			p.Store.Diagnostic("ERROR", err.Error())
 			response = "操作失败，请检查日志。"
 		}
@@ -733,7 +733,7 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		return "Autochat 已在本群禁用", nil
 	case "reset":
 		if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("重置前备份失败")
 			p.Store.Diagnostic("ERROR", err.Error())
 			return "备份失败，已中止重置；会话、记忆和画像均未清除。", nil
 		}

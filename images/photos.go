@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"maps"
 	"mime/multipart"
 	"net/http"
@@ -19,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -318,7 +318,7 @@ func (l *Library) Discard(m Media) {
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
 	if err := l.cleanup(m.Digest, "jpg", false); err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("清理旧照片文件失败")
 	}
 }
 

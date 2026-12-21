@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/robfig/cron/v3"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
@@ -127,7 +127,7 @@ func Start(parent context.Context) (*Plugin, error) {
 	}
 	p.jobs.Start()
 	p.handlers.Go(p.tick)
-	log.Printf("nyaturingtest 已加载 %d 个启用群", len(p.sessions))
+	log.Info().Msgf("nyaturingtest 已加载 %d 个启用群", len(p.sessions))
 	return p, nil
 }
 
@@ -206,7 +206,7 @@ func (p *Plugin) Close() {
 	p.cancel()
 	if p.api != nil {
 		if err := p.api.Shutdown(context.Background()); err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("关闭 WebConsole API 失败")
 		}
 	}
 	<-p.jobs.Stop().Done()
@@ -221,7 +221,7 @@ func (p *Plugin) Close() {
 	p.client.CloseIdleConnections()
 	p.Store.Close()
 	if err := p.DB.Close(); err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("关闭数据库失败")
 	}
 }
 

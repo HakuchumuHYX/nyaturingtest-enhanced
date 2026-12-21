@@ -4,11 +4,12 @@ import (
 	"database/sql"
 	_ "embed"
 	"fmt"
-	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/rs/zerolog/log"
 
 	_ "modernc.org/sqlite"
 )
@@ -41,7 +42,7 @@ func Open(dir string) (*sql.DB, error) {
 	})
 	if err != nil {
 		if closeErr := db.Close(); closeErr != nil {
-			log.Print(closeErr)
+			log.Error().Err(closeErr).Msg("关闭数据库失败")
 		}
 		return nil, fmt.Errorf("打开 %s: %w", file, err)
 	}
@@ -55,7 +56,7 @@ func Write(db *sql.DB, fn func(*sql.Tx) error) error {
 	}
 	defer func() {
 		if err := tx.Rollback(); err != nil && err != sql.ErrTxDone {
-			log.Print(err)
+			log.Error().Err(err).Msg("回滚事务失败")
 		}
 	}()
 	if err := fn(tx); err != nil {

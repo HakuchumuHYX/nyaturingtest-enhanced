@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
-	"log"
 	"math"
 	"slices"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/llm"
@@ -169,7 +169,7 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 		var err error
 		vectors, err = Embed(ctx, index.Store, index.HTTP, index.Config.Embedding, texts, "")
 		if err != nil {
-			log.Printf("记忆待补算: %v", err)
+			log.Warn().Err(err).Msg("记忆待补算")
 		}
 	}
 	index.mu.Lock()

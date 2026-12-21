@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/external"
@@ -275,7 +275,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("请求反馈失败")
 		if threads.Items == nil || s.ctx.Err() != nil {
 			return 0
 		}
@@ -318,7 +318,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	s.Store.Record(`INSERT INTO autochat_looks(created_at_ms,group_id,trigger,unread,willing,threshold,self_share,
 		muted,speak,focus,react,poke) VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''))`,
 		time.Now().UnixMilli(), s.ID, trigger, count, willing, threshold, selfShare, muted, speak, focusText, actions.react, actions.poke)
-	log.Printf("speak_decision group=%s trigger=%s unread=%d willing=%v threshold=%.2f self_share=%.2f muted=%v speak=%v", s.ID, trigger, count, willing, threshold, selfShare, muted, speak)
+	log.Info().Str("group", s.ID).Str("trigger", trigger).Int("unread", count).Interface("willing", willing).Float64("threshold", threshold).Float64("self_share", selfShare).Bool("muted", muted).Bool("speak", speak).Msg("speak_decision")
 	if !speak {
 		s.actions(self, actions)
 		return 0
@@ -365,7 +365,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		}
 		lines, err := external.Search(s.ctx, s.Store, s.ID, s.HTTP, s.Settings.Search, query, question)
 		if err != nil {
-			log.Print(err)
+			log.Warn().Err(err).Msg("网页搜索失败")
 		} else {
 			fields["web_results"] = lines
 		}
@@ -397,7 +397,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		e := s.Settings.Rerank
 		ranks, err := memory.Rerank(s.ctx, s.Store, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)
 		if err != nil {
-			log.Printf("动态重排失败: %v", err)
+			log.Warn().Err(err).Msg("动态重排失败")
 		}
 		selected := []string{}
 		for _, rank := range ranks[:min(2, len(ranks))] {
@@ -414,7 +414,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	answer, err := s.Chat.Generate(s.ctx, s.ID, prompts.ChatSystemPrompt, prompt, inputs...)
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("生成聊天回复失败")
 	}
 	if s.ctx.Err() != nil {
 		return 0
@@ -480,7 +480,7 @@ func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhot
 		} else if target := strings.TrimSpace(rawTarget.Str); target != "" {
 			id, err := strconv.ParseInt(target, 10, 64)
 			if err != nil {
-				log.Print(err)
+				log.Warn().Err(err).Str("target", target).Msg("解析目标用户失败")
 			} else if id != 0 {
 				r.target = strconv.FormatInt(id, 10)
 			}

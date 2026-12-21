@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
-	"log"
 	"math"
 	"net/http"
 	"slices"
@@ -15,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -222,7 +222,7 @@ func (index *Index) rerank(ctx context.Context, items []match, queries []string,
 			}
 			result, err := Rerank(ctx, index.Store, index.HTTP, e.Endpoint, q, docs, instruction, cutoff)
 			if err != nil {
-				log.Printf("重排请求失败: %v", err)
+				log.Warn().Err(err).Msg("重排请求失败")
 			}
 			done <- result
 		}()
@@ -285,7 +285,7 @@ func (index *Index) Search(ctx context.Context, unread []messages.Message, summa
 	if err != nil {
 		return nil, nil, err
 	}
-	log.Printf("rag_search group=%s queries=%d matches=%d", index.Group, len(queries), len(items))
+	log.Info().Str("group", index.Group).Int("queries", len(queries)).Int("matches", len(items)).Msg("rag_search")
 	lines, refs := formatLines(items)
 	return lines, refs, nil
 }

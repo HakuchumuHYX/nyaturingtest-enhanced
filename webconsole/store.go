@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/url"
 	"path/filepath"
@@ -16,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 type entry struct {
@@ -35,26 +36,26 @@ type Store struct {
 
 func Open(path string) *Store {
 	if path == "" {
-		log.Print("未设置 webconsole_db，跳过历史记录")
+		log.Info().Msg("未设置 webconsole_db，跳过历史记录")
 		return nil
 	}
 	file, err := filepath.Abs(path)
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("WebConsole 数据库路径无效")
 		return nil
 	}
 	uri := url.URL{Scheme: "file", Path: file}
 	db, err := sql.Open("sqlite", uri.String()+"?mode=rw&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("WebConsole 打开数据库失败")
 		return nil
 	}
 	db.SetMaxOpenConns(1)
 	for _, table := range []string{"autochat_llm_calls", "autochat_looks", "autochat_maintenance_runs", "diagnostic_logs"} {
 		if _, err := db.Exec("SELECT 1 FROM " + table + " LIMIT 0"); err != nil {
-			log.Printf("WebConsole 无法读取 %s: %v", table, err)
+			log.Error().Err(err).Str("table", table).Msg("WebConsole 无法读取数据表")
 			if err := db.Close(); err != nil {
-				log.Print(err)
+				log.Error().Err(err).Msg("WebConsole 关闭数据库失败")
 			}
 			return nil
 		}
@@ -74,15 +75,15 @@ func Open(path string) *Store {
 				break
 			}
 			if err != nil && !failed {
-				log.Printf("WebConsole 写入失败: %v", err)
+				log.Warn().Err(err).Msg("WebConsole 写入失败")
 			}
 			if err == nil && failed {
-				log.Print("WebConsole 写入恢复")
+				log.Info().Msg("WebConsole 写入恢复")
 			}
 			failed = err != nil
 		}
 		if err := db.Close(); err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("WebConsole 关闭数据库失败")
 		}
 	}()
 	return s
@@ -103,14 +104,14 @@ func (s *Store) Close() {
 	select {
 	case <-s.done:
 	case <-time.After(5 * time.Second):
-		log.Printf("WebConsole 退出等待超时，尚有 %d 条记录", s.pending.Load())
+		log.Warn().Int64("pending", s.pending.Load()).Msg("WebConsole 退出等待超时")
 	}
 }
 
 // 队列自身的错误只走本地日志，避免递归写库。
 func (s *Store) reportDrops() {
 	if s.dropped > 0 {
-		log.Printf("WebConsole 队列累计跳过 %d 条记录", s.dropped)
+		log.Warn().Int("dropped", s.dropped).Msg("WebConsole 队列累计跳过记录")
 		s.dropped = 0
 	}
 }
@@ -131,7 +132,7 @@ func (s *Store) Record(query string, args ...any) {
 	default:
 		s.pending.Add(-1)
 		if s.dropped == 0 {
-			log.Print("WebConsole 写入队列已满")
+			log.Warn().Msg("WebConsole 写入队列已满")
 		}
 		s.dropped++
 	}
@@ -139,7 +140,7 @@ func (s *Store) Record(query string, args ...any) {
 
 func (s *Store) Warningf(format string, args ...any) {
 	text := fmt.Sprintf(format, args...)
-	log.Print(text)
+	log.Warn().Msg(text)
 	s.diagnostic("WARNING", text)
 }
 
@@ -162,11 +163,11 @@ func (s *Store) diagnostic(level, message string) {
 	var compressed bytes.Buffer
 	writer := gzip.NewWriter(&compressed)
 	if _, err := writer.Write([]byte(full)); err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("WebConsole 压缩诊断日志失败")
 		return
 	}
 	if err := writer.Close(); err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("WebConsole 压缩诊断日志失败")
 		return
 	}
 	text := []rune(message)

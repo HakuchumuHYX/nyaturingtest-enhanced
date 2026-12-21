@@ -16,7 +16,6 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"os"
@@ -30,6 +29,7 @@ import (
 	"github.com/disintegration/imaging"
 	"github.com/gen2brain/webp"
 	"github.com/kettek/apng"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -141,7 +141,7 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 			return data, "", nil
 		}
 		if err != nil && !os.IsNotExist(err) {
-			log.Print(err)
+			log.Warn().Err(err).Msg("读取图片缓存失败")
 		}
 	}
 	for attempt := 1; ; attempt++ {
@@ -151,7 +151,7 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 		if err == nil {
 			if key != "" {
 				if err := writeAtomic(path, data); err != nil {
-					log.Print(err)
+					log.Warn().Err(err).Msg("写入图片缓存失败")
 				}
 			}
 			return data, "", nil
@@ -162,7 +162,7 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 		if attempt == 2 || ctx.Err() != nil {
 			return nil, "[图片下载失败]", err
 		}
-		log.Printf("图片下载失败，稍后重试: %v", err)
+		log.Warn().Err(err).Msg("图片下载失败，稍后重试")
 		select {
 		case <-ctx.Done():
 			return nil, "[图片下载失败]", ctx.Err()
@@ -382,13 +382,13 @@ func cachedCaption(digest string) string {
 	if cached, err := os.ReadFile(path); err == nil {
 		now := time.Now()
 		if err := os.Chtimes(path, now, now); err != nil {
-			log.Print(err)
+			log.Warn().Err(err).Msg("更新图片缓存时间失败")
 		}
 		if len(cached) > 0 {
 			return string(cached)
 		}
 	} else if !os.IsNotExist(err) {
-		log.Print(err)
+		log.Warn().Err(err).Msg("读取图片缓存失败")
 	}
 	return ""
 }
@@ -409,7 +409,7 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 	if sticker {
 		prompt = prompts.StickerCaption
 		if grid, err := stickerGrid(data, ext); err != nil {
-			log.Printf("表情包拼图失败，使用首帧: %v", err)
+			log.Warn().Err(err).Msg("表情包拼图失败，使用首帧")
 		} else if len(grid) > 0 {
 			input.URL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(grid)
 		}
@@ -445,7 +445,7 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 		return "", nil, errors.New("图片描述为空")
 	}
 	if err := writeAtomic(path, []byte(caption)); err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("写入图片描述缓存失败")
 	}
 	return caption, keep, nil
 }

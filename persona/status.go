@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -15,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -41,7 +41,7 @@ func (s Status) Current() gjson.Result {
 func moment(value string) time.Time {
 	t, err := time.ParseInLocation("2006-01-02T15:04:05", value, time.Local)
 	if err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("解析状态时间失败")
 	}
 	return t
 }

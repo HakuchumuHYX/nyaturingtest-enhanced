@@ -2,12 +2,12 @@ package chat
 
 import (
 	"database/sql"
-	"log"
 	"math"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/messages"
@@ -42,7 +42,7 @@ func emotion(current [3]float64, raw gjson.Result) ([3]float64, bool) {
 			target, err = v.Float(), nil
 		}
 		if err != nil || math.IsNaN(target) || math.IsInf(target, 0) {
-			log.Printf("无效心情字段 %s: %v", key, err)
+			log.Warn().Err(err).Str("key", key).Msg("无效心情字段")
 			return current, false
 		}
 		lower := -1.0
@@ -119,7 +119,7 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 				var parseErr error
 				delta, parseErr = strconv.ParseInt(strings.TrimSpace(change.Str), 10, 64)
 				if parseErr != nil {
-					log.Printf("好感度变化无效: %v", parseErr)
+					log.Warn().Err(parseErr).Msg("好感度变化无效")
 					delta = 0
 				}
 			}

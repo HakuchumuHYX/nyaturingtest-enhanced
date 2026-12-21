@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
@@ -142,7 +142,7 @@ func FaceName(id string, faces map[string]string) string {
 func cardText(card gjson.Result) string {
 	if card.Type == gjson.String {
 		if !gjson.Valid(card.Str) {
-			log.Print("卡片 JSON 解析失败")
+			log.Warn().Msg("卡片 JSON 解析失败")
 			return "[卡片]"
 		}
 		card = gjson.Parse(card.Str)
@@ -207,7 +207,7 @@ func Segments(event gjson.Result) []gjson.Result {
 	if segments.Type == gjson.String {
 		data, err := json.Marshal(message.ParseMessageFromString(segments.Str))
 		if err != nil {
-			log.Print(err)
+			log.Error().Err(err).Msg("序列化消息失败")
 			return nil
 		}
 		segments = gjson.ParseBytes(data)

@@ -6,12 +6,13 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rs/zerolog/log"
 
 	"autochat/plugins/nyaturingtest/config"
 )
@@ -30,7 +31,7 @@ func Backup(db *sql.DB, dir string) error {
 	}
 	defer func() {
 		if err := os.RemoveAll(stage); err != nil {
-			log.Print(err)
+			log.Warn().Err(err).Msg("清理备份临时目录失败")
 		}
 	}()
 	snapshot := filepath.Join(stage, "nyabot.sqlite")
@@ -84,21 +85,21 @@ func Backup(db *sql.DB, dir string) error {
 	}
 	old, err := filepath.Glob(filepath.Join(config.BackupDir, "nyabot_backup_*.zip"))
 	if err != nil {
-		log.Print(err)
+		log.Error().Err(err).Msg("查找旧备份失败")
 	}
 	for _, name := range old {
 		if name != dest {
 			if err := os.Remove(name); err != nil {
-				log.Print(err)
+				log.Error().Err(err).Msg("删除旧备份失败")
 			}
 		}
 	}
 	// 清理失败不影响已完成的备份和随后执行的重置。
 	if _, err = db.Exec(`DELETE FROM nyabot_global_messages WHERE time<?`, Stamp(now.AddDate(0, 0, -180))); err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("清理过期全局消息失败")
 	}
 	if _, err = db.Exec(`DELETE FROM nyabot_token_usage WHERE timestamp<?`, Stamp(now.AddDate(0, 0, -90))); err != nil {
-		log.Print(err)
+		log.Warn().Err(err).Msg("清理过期 token 用量失败")
 	}
 	return nil
 }

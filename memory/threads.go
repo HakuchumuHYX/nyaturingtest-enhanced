@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"database/sql"
 	"fmt"
-	"log"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/messages"
@@ -95,7 +95,7 @@ func threadDates(kind, due string, said time.Time) (string, time.Time, time.Time
 		for year := said.Year(); year <= said.Year()+1; year++ {
 			t, err := time.ParseInLocation("2006-1-2", fmt.Sprintf("%04d-%s", year, due), time.Local)
 			if err != nil {
-				log.Print(err)
+				log.Warn().Err(err).Msg("解析日程日期失败")
 				break
 			}
 			if t.Before(day) {

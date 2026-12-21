@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"maps"
 	"slices"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/llm"
@@ -387,6 +387,6 @@ func (index *Index) fillTable(ctx context.Context, table string, filled *int) er
 		if table == "nyabot_memories" {
 			*filled += len(ids)
 		}
-		log.Printf("补算 %s 向量 %d 条", table, len(ids))
+		log.Info().Str("table", table).Int("count", len(ids)).Msg("补算向量")
 	}
 }

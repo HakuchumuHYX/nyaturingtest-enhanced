@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"math"
 	"net/http"
 	"regexp"
@@ -19,6 +18,7 @@ import (
 	"github.com/RealAlexandreAI/json-repair"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
@@ -149,7 +149,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 	}()
 	e := c.endpoint
 	defer func() {
-		log.Printf("llm endpoint=%s model=%s latency_ms=%d error=%v", c.name, e.Model, time.Since(start).Milliseconds(), err)
+		log.Info().Str("endpoint", c.name).Str("model", e.Model).Int64("latency_ms", time.Since(start).Milliseconds()).Err(err).Msg("llm")
 	}()
 	var content any = prompt
 	if len(images) > 0 {
@@ -227,7 +227,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 				return result, c.failure("length", errors.New("finish_reason=length"))
 			}
 			if daily {
-				log.Printf("daily_usage prompt_tokens=%d completion_tokens=%d", usage.Prompt, usage.Completion)
+				log.Info().Int64("prompt_tokens", usage.Prompt).Int64("completion_tokens", usage.Completion).Msg("daily_usage")
 				if choice.FinishReason != "" && choice.FinishReason != "stop" {
 					return result, c.failure("invalid_response", fmt.Errorf("群层请求未正常结束: %s", choice.FinishReason))
 				}

@@ -138,12 +138,55 @@ Go 1.26。配置、预设、数据、备份和缓存都相对进程工作目录�
 └── cache/nyaturingtest/image_cache/   图片缓存
 ```
 
-根目录的 `go.mod` 定义模块名，例如：
+根目录的 `go.mod` 定义模块名和全部依赖（不在本插件仓库内，完整内容如下）：
 
 ```go
 module autochat
 
 go 1.26.0
+
+require (
+	github.com/6tail/lunar-go v1.4.8
+	github.com/RealAlexandreAI/json-repair v0.0.19
+	github.com/chromedp/chromedp v0.24.8
+	github.com/disintegration/imaging v1.6.2
+	github.com/gen2brain/webp v0.6.4
+	github.com/google/uuid v1.6.0
+	github.com/kettek/apng v0.0.0-20250827064933-2bb5f5fcf253
+	github.com/openai/openai-go/v3 v3.74.0
+	github.com/robfig/cron/v3 v3.0.1
+	github.com/rs/zerolog v1.35.1
+	github.com/sirupsen/logrus v1.9.3
+	github.com/tidwall/gjson v1.19.0
+	github.com/wdvxdr1123/ZeroBot v1.8.2
+	golang.org/x/text v0.41.0
+	modernc.org/sqlite v1.54.0
+)
+
+require (
+	github.com/FloatTech/ttl v0.0.0-20250224045156-012b1463287d // indirect
+	github.com/RomiChan/syncx v0.0.0-20240418144900-b7402ffdebc7 // indirect
+	github.com/RomiChan/websocket v1.4.3-0.20251002072000-d3eb41798438 // indirect
+	github.com/chromedp/cdproto v0.161.4 // indirect
+	github.com/coder/websocket v1.8.15 // indirect
+	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/ebitengine/purego v0.10.1 // indirect
+	github.com/fumiama/orbyte v0.0.0-20251002065953-3bb358367eb5 // indirect
+	github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875 // indirect
+	github.com/mattn/go-colorable v0.1.14 // indirect
+	github.com/mattn/go-isatty v0.0.20 // indirect
+	github.com/ncruces/go-strftime v1.0.0 // indirect
+	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	github.com/tidwall/match v1.1.1 // indirect
+	github.com/tidwall/pretty v1.2.1 // indirect
+	github.com/tidwall/sjson v1.2.5 // indirect
+	golang.org/x/image v0.0.0-20191009234506-e7c1f5e7dbb8 // indirect
+	golang.org/x/net v0.58.0 // indirect
+	golang.org/x/sys v0.47.0 // indirect
+	modernc.org/libc v1.74.1 // indirect
+	modernc.org/mathutil v1.7.1 // indirect
+	modernc.org/memory v1.11.0 // indirect
+)
 ```
 
 宿主和插件在同一个模块里，插件内部的 import 路径以模块名开头，比如 `autochat/plugins/nyaturingtest/storage`。
