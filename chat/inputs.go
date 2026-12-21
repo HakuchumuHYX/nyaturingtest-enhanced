@@ -220,7 +220,7 @@ func (s *Session) inputs(state storage.State, previous, unread []messages.Messag
 	knowledge := []string{}
 	for _, line := range s.Role.Knowledges {
 		if strings.TrimSpace(line) != "" {
-			knowledge = append(knowledge, "【设定/knowledge】 "+strings.TrimSpace(line))
+			knowledge = append(knowledge, "【设定/knowledge】 "+line)
 		}
 	}
 	slices.Sort(knowledge)

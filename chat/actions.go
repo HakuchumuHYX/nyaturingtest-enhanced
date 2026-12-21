@@ -210,9 +210,11 @@ func (s *Session) RecordAction(m messages.Message) error {
 	return nil
 }
 
-func (s *Session) Reaction(m messages.Message, emoji string, count int64) error {
+func (s *Session) Reaction(self int64, m messages.Message, emoji string, count int64) error {
+	s.facesPrompt(self)
+	m.ReactionEmoji = emoji
 	s.faces.Lock()
-	name := cmp.Or(messages.FaceName(emoji, s.faceNames), emoji)
+	name := cmp.Or(messages.FaceName(emoji, s.faceNames), "未知")
 	s.faces.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -225,17 +227,18 @@ func (s *Session) Reaction(m messages.Message, emoji string, count int64) error 
 		if target.Name == s.Role.Name {
 			who = "你的"
 		}
-		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Limit(target.Content, 20), name)
+		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Prefix(target.Content, 20), name)
 		if m.Name != s.Role.Name {
-			for i, prev := range s.history {
-				if prev.ReactionID == m.ReactionID && prev.Name != s.Role.Name && strings.HasPrefix(prev.Content, prefix) {
-					m.ID = prev.ID
+			for i, prev := range recent {
+				if prev.ReactionID == m.ReactionID && prev.Name != s.Role.Name && prev.ReactionEmoji == emoji {
+					m.ID, m.Time = prev.ID, prev.Time
 					m.Reactors = slices.Clone(prev.Reactors)
 					m.Mentions = map[string]string{prev.User: prev.Name}
 					for user, n := range prev.Mentions {
 						m.Mentions[user] = n
 					}
-					s.history = slices.Delete(s.history, i, i+1)
+					index := len(s.history) - len(recent) + i
+					s.history = slices.Delete(s.history, index, index+1)
 					break
 				}
 			}
@@ -274,9 +277,9 @@ func (s *Session) actions(self int64, batch []messages.Message, feedback gjson.R
 		s.faces.Lock()
 		emoji := s.faceIDs[strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "️", "")]
 		s.faces.Unlock()
-		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name {
-			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.ID), 10, 64)
-			if err == nil {
+		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name && s.canSend() {
+			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.PlatformID()), 10, 64)
+			if err == nil && id != 0 {
 				_, err = s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": id, "emoji_id": emoji, "set": true})
 			}
 			if err != nil {
@@ -284,7 +287,7 @@ func (s *Session) actions(self int64, batch []messages.Message, feedback gjson.R
 			}
 		}
 	}
-	if target := strings.TrimSpace(feedback.Get("poke").String()); target != "" && target != messages.GroupBot && target != fmt.Sprint(self) {
+	if target := strings.TrimSpace(feedback.Get("poke").String()); target != "" && target != messages.GroupBot && target != fmt.Sprint(self) && s.canSend() {
 		for _, m := range batch {
 			if m.User != target && m.Mentions[target] == "" {
 				continue

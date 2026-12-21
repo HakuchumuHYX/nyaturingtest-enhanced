@@ -138,10 +138,7 @@ func (s *Session) chatMessages(fields map[string]any, previous, unread []message
 	}
 	items := make([]chatMessage, len(unread))
 	for i, m := range unread {
-		id := m.ID
-		if m.Action() {
-			id = ""
-		}
+		id := m.PlatformID()
 		items[i] = chatMessage{id, m.Name, m.Content}
 	}
 	fields["new_msgs"] = items
@@ -264,7 +261,6 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	var willing any
 	focus := -1
 	if valid {
-		s.actions(self, unread, feedback)
 		if feedback.Get("corrections.#").Int() > 0 {
 			sources := slices.Clone(unread)
 			s.spawn(func() {
@@ -296,6 +292,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		feedback.Get("focus").Value(), feedback.Get("react.emoji").Str, feedback.Get("poke").String())
 	log.Printf("speak_decision group=%s trigger=%s speak=%v", s.ID, trigger, speak)
 	if !speak {
+		s.actions(self, unread, feedback)
 		return 0
 	}
 	state = s.Snapshot()
@@ -384,9 +381,12 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	answer, err := s.Chat.Generate(s.ctx, s.ID, prompts.ChatSystemPrompt, prompt, inputs...)
 	if err != nil {
 		log.Print(err)
+	}
+	if s.ctx.Err() != nil {
 		return 0
 	}
-	if !answer.Get("reply").IsArray() {
+	s.actions(self, unread, feedback)
+	if err != nil || !answer.Get("reply").IsArray() || s.ctx.Err() != nil {
 		return 0
 	}
 	replies := parseReplies(answer.Get("reply").Array(), album, true)
@@ -409,7 +409,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		if fields["focus"] != nil && i != focus {
 			continue
 		}
-		if m.Name != s.Role.Name && m.User != messages.GroupBot {
+		if m.User != "" && m.Name != s.Role.Name && m.User != messages.GroupBot {
 			s.partners[m.User] = true
 		}
 	}
@@ -441,13 +441,13 @@ func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhot
 			r.content = strings.TrimSpace(content.String())
 		}
 		rawTarget := item.Get("target_id")
-		if rawTarget.Type == gjson.Number && rawTarget.Float() != 0 {
+		if rawTarget.Type == gjson.Number && rawTarget.Int() != 0 && rawTarget.Float() == float64(rawTarget.Int()) {
 			r.target = strconv.FormatInt(rawTarget.Int(), 10)
 		} else if target := strings.TrimSpace(rawTarget.Str); target != "" {
 			id, err := strconv.ParseInt(target, 10, 64)
 			if err != nil {
 				log.Print(err)
-			} else {
+			} else if id != 0 {
 				r.target = strconv.FormatInt(id, 10)
 			}
 		}
@@ -513,7 +513,7 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 			continue
 		}
 		target := item.target
-		if !slices.ContainsFunc(history, func(m messages.Message) bool { return m.ID == target }) {
+		if target != "" && !slices.ContainsFunc(history, func(m messages.Message) bool { return m.PlatformID() == target }) {
 			target = ""
 		}
 		if content != "" {
@@ -529,7 +529,7 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 			if err := s.sendOne(self, "", target, media); err != nil {
 				log.Print(err)
 			}
-			if i+1 < len(replies) && !s.pause(media.Caption) {
+			if i+1 < len(replies) && !s.pause(mediaText(media)) {
 				return
 			}
 		}
@@ -546,30 +546,35 @@ func (s *Session) pause(text string) bool {
 	}
 }
 
+func mediaText(media images.Media) string {
+	label := "图片"
+	if media.Kind == "sticker" {
+		label = "表情包"
+	}
+	return "[" + label + ": " + media.Caption + "]"
+}
+
+func (s *Session) canSend() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ctx.Err() == nil && !s.mutedUntil.After(time.Now())
+}
+
 func (s *Session) sendOne(self int64, content, target string, media images.Media) error {
 	s.sending.Lock()
 	defer s.sending.Unlock()
-	if err := s.ctx.Err(); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	muted := time.Now().Before(s.mutedUntil)
-	s.mu.Unlock()
-	if muted {
-		return errors.New("禁言期间取消发送")
+	if !s.canSend() {
+		return errors.New("会话结束或禁言期间取消发送")
 	}
 	id, err := s.Send(s.ctx, self, s.ID, content, target, media)
 	if err != nil {
 		return err
 	}
 	if len(media.Data) > 0 {
-		label := "图片"
-		if media.Kind == "sticker" {
-			label = "表情包"
-		} else {
+		if media.Kind != "sticker" {
 			s.photoTimes = append(s.photoTimes, time.Now())
 		}
-		content += "[" + label + ": " + media.Caption + "]"
+		content += mediaText(media)
 		if err := s.Images.Sent(s.ctx, s.ID, s.Snapshot().Preset, media); err != nil {
 			log.Print(err)
 		}

@@ -23,6 +23,9 @@ import (
 )
 
 type Runtime struct {
+	// 配额属于群，禁用后重新启用也要沿用。
+	limitsMu                   sync.Mutex
+	limits                     map[string]*groupLimits
 	Action                     func(context.Context, int64, string, map[string]any) (gjson.Result, error)
 	faces                      sync.Mutex
 	faceNames, faceIDs         map[string]string
@@ -37,15 +40,20 @@ type Runtime struct {
 	Send                       func(context.Context, int64, string, string, string, images.Media) (string, error)
 }
 
-type Session struct {
-	*Runtime
+type groupLimits struct {
+	queryMu     sync.Mutex
+	queries     map[string]time.Time
 	lastAttempt time.Time
 	attempts    int
+}
+
+type Session struct {
+	*Runtime
+	*groupLimits
 	photoReady  time.Time
 	photoTimes  []time.Time
 	background  sync.WaitGroup
 	activeTasks atomic.Int64
-	queries     map[string]time.Time
 	originals   map[string][]llm.Image
 	recalled    map[string]string
 	ID          string
@@ -76,15 +84,79 @@ func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	role := config.Presets()[state.Preset]
+	return rt.startWorker(parent, id, state, history, nil, false), nil
+}
+
+// 修改和重新读取在同一事务内完成。读取失败时仍能用旧快照恢复 worker。
+func (rt *Runtime) Reconfigure(parent context.Context, id, preset string, previous *Session, reset bool) (*Session, error) {
+	if previous != nil {
+		previous.Stop()
+	}
+	var state storage.State
+	var history []messages.Message
+	err := storage.Write(rt.DB, func(tx *sql.Tx) error {
+		var err error
+		if reset {
+			err = storage.Reset(tx, id)
+		} else {
+			err = storage.Enable(tx, id, preset)
+		}
+		if err != nil {
+			return err
+		}
+		state, err = storage.Load(tx, id)
+		if err != nil {
+			return err
+		}
+		history, err = storage.History(tx, id, time.Now(), 200)
+		return err
+	})
+	if err != nil {
+		if previous == nil {
+			return nil, err
+		}
+		previous.mu.Lock()
+		state, history = previous.state, slices.Clone(previous.history)
+		previous.mu.Unlock()
+		reset = false
+	}
+	return rt.startWorker(parent, id, state, history, previous, reset), err
+}
+
+func (rt *Runtime) startWorker(parent context.Context, id string, state storage.State, history []messages.Message, previous *Session, reset bool) *Session {
+	rt.limitsMu.Lock()
+	if rt.limits == nil {
+		rt.limits = make(map[string]*groupLimits)
+	}
+	limits := rt.limits[id]
+	if limits == nil {
+		limits = &groupLimits{queries: make(map[string]time.Time)}
+		rt.limits[id] = limits
+	}
+	rt.limitsMu.Unlock()
+	role, ok := config.Presets()[state.Preset]
+	if !ok && state.Preset != "" {
+		log.Printf("群 %s 预设 %s 不存在，暂停发言", id, state.Preset)
+	}
 	if state.Life == "" {
 		state.Life = role.Seed
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Session{
 		index:   memory.Index{DB: rt.DB, HTTP: rt.HTTP, Config: rt.Settings, Group: id},
-		Runtime: rt, ID: id, Role: role, state: state, history: history,
+		Runtime: rt, groupLimits: limits, ID: id, Role: role, state: state, history: history,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
+	}
+	if previous != nil {
+		previous.mu.Lock()
+		s.self = previous.self
+		s.mutedUntil = previous.mutedUntil
+		s.photoReady, s.photoTimes = previous.photoReady, previous.photoTimes
+		s.groupInfo, s.groupInfoAt = previous.groupInfo, previous.groupInfoAt
+		if !reset {
+			s.lastLook, s.partners = previous.lastLook, previous.partners
+		}
+		previous.mu.Unlock()
 	}
 	go s.worker()
 	s.background.Go(func() {
@@ -103,7 +175,7 @@ func (rt *Runtime) Start(parent context.Context, id string) (*Session, error) {
 			}
 		}
 	})
-	return s, nil
+	return s
 }
 
 func (s *Session) Stop() {
@@ -135,10 +207,19 @@ func (s *Session) Refresh() error {
 	return nil
 }
 
-func (s *Session) Mute(duration time.Duration) {
+func (s *Session) SetMute(subtype string, everyone bool, seconds int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.mutedUntil = time.Now().Add(duration)
+	switch subtype {
+	case "unban":
+		s.mutedUntil = time.Time{}
+	case "ban":
+		if everyone {
+			s.mutedUntil = time.Date(9999, 12, 31, 23, 59, 59, 0, time.Local)
+		} else {
+			s.mutedUntil = time.Now().Add(time.Duration(seconds) * time.Second)
+		}
+	}
 }
 
 func (s *Session) Wake() {
@@ -199,11 +280,10 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 	if s.ctx.Err() != nil {
 		return s.ctx.Err()
 	}
-	if m.ID != "" {
-		for _, items := range [][]messages.Message{s.pending, s.history} {
-			if slices.ContainsFunc(items, func(prev messages.Message) bool { return prev.ID == m.ID }) {
-				return nil
-			}
+	m.EnsureID()
+	for _, items := range [][]messages.Message{s.pending, s.history} {
+		if slices.ContainsFunc(items, func(prev messages.Message) bool { return prev.ID == m.ID }) {
+			return nil
 		}
 	}
 	s.self = self
@@ -251,6 +331,7 @@ func (s *Session) Recall(id, content string) error {
 }
 
 func (s *Session) remember(m messages.Message) error {
+	m.EnsureID()
 	err := storage.SaveMessage(s.DB, s.ID, m)
 	s.history = append(s.history, m)
 	slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })

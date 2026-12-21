@@ -25,21 +25,19 @@ func (s *Session) initiate(now time.Time) error {
 	}
 	if now.Format(time.DateOnly) != s.lastAttempt.Format(time.DateOnly) {
 		s.attempts = 0
+		s.lastAttempt = time.Time{}
 	}
 	if s.Role.Name == "" || s.attempts >= 2 || now.Sub(s.lastAttempt) < 4*time.Hour {
 		return nil
 	}
 	s.mu.Lock()
 	history, self, state := slices.Clone(s.history), s.self, s.state
-	busy := len(s.pending) > 0 || s.mutedUntil.After(now)
+	quiet := s.quietForInitiative(now)
 	s.mu.Unlock()
-	if self == 0 || len(history) == 0 || busy {
+	if self == 0 || !quiet {
 		return nil
 	}
 	last := history[len(history)-1]
-	if last.Name == s.Role.Name || now.Sub(last.Time) < 2*time.Hour {
-		return nil
-	}
 	status, err := persona.Load(s.DB, state.Preset)
 	if err != nil {
 		return err
@@ -136,15 +134,40 @@ func (s *Session) initiate(now time.Time) error {
 		return err
 	}
 	s.mu.Lock()
-	busy = len(s.pending) > 0 || s.mutedUntil.After(time.Now())
+	quiet = s.quietForInitiative(time.Now())
 	s.mu.Unlock()
-	if busy {
+	if !quiet {
 		return nil
 	}
 	replies := parseReplies([]gjson.Result{result}, nil, s.Settings.Image.Model != "")
 	s.dispatch(self, replies, history, nil)
-	if !s.Snapshot().Spoke.After(now) {
+	if !s.Snapshot().Spoke.After(state.Spoke) {
 		return nil
 	}
-	return storage.Write(s.DB, func(tx *sql.Tx) error { return threads.Close(tx, result.Get("threads")) })
+	closed := result.Get("threads")
+	s.partners = map[string]bool{}
+	for _, m := range recent {
+		if m.User != "" && m.Name != s.Role.Name {
+			s.partners[m.User] = true
+		}
+	}
+	if closed.IsArray() {
+		for _, ref := range closed.Array() {
+			for _, item := range threads.Items {
+				if item.Ref == ref.Str && item.User != "" {
+					s.partners[item.User] = true
+				}
+			}
+		}
+	}
+	return storage.Write(s.DB, func(tx *sql.Tx) error { return threads.Close(tx, closed) })
+}
+
+// 调用方持有 s.mu。通知直接进入历史，检查 pending 无法发现这类活动。
+func (s *Session) quietForInitiative(now time.Time) bool {
+	if s.ctx.Err() != nil || len(s.pending) > 0 || s.mutedUntil.After(now) || len(s.history) == 0 {
+		return false
+	}
+	last := s.history[len(s.history)-1]
+	return last.Name != s.Role.Name && now.Sub(last.Time) >= 2*time.Hour
 }

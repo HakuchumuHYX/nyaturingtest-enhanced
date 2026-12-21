@@ -35,12 +35,9 @@ func relation(level int) int {
 }
 
 func (s *Session) QuerySlot(user string) time.Duration {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.queryMu.Lock()
+	defer s.queryMu.Unlock()
 	now := time.Now()
-	if s.queries == nil {
-		s.queries = map[string]time.Time{}
-	}
 	wait := max(s.queries[user].Add(30*time.Second).Sub(now), s.queries[""].Add(3*time.Second).Sub(now))
 	if wait > 0 {
 		return wait

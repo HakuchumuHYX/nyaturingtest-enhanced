@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/wdvxdr1123/ZeroBot/message"
 
@@ -25,7 +26,7 @@ type Picture struct {
 }
 
 type Message struct {
-	ForwardID, ReactionID                    string
+	ForwardID, ReactionID, ReactionEmoji     string
 	Reactors                                 []string
 	Pictures                                 []Picture
 	CaptionDone                              chan struct{}
@@ -37,6 +38,27 @@ type Message struct {
 	ReplyID                                  string
 }
 
+// 与 Python message_final_id 一致，首次入队后即使内容被补写也沿用同一个 ID。
+func (m *Message) EnsureID() {
+	if m.ID != "" {
+		return
+	}
+	stamp := strconv.FormatFloat(float64(m.Time.UnixMicro())/1e6, 'f', -1, 64)
+	if !strings.Contains(stamp, ".") {
+		stamp += ".0"
+	}
+	key := strings.Join([]string{strings.ToValidUTF8(m.Content, ""), stamp, m.User, strings.ToValidUTF8(m.Name, "")}, "_")
+	m.ID = uuid.NewSHA1(uuid.NameSpaceDNS, []byte(key)).String()
+}
+
+func (m Message) PlatformID() string {
+	id, err := strconv.ParseInt(m.ID, 10, 64)
+	if err != nil || id == 0 || m.Action() {
+		return ""
+	}
+	return m.ID
+}
+
 func (m *Message) Recall(content string) {
 	m.Content = content
 	m.OwnText = ""
@@ -45,8 +67,7 @@ func (m *Message) Recall(content string) {
 }
 
 func (m Message) Action() bool {
-	return m.Notice || m.Poke || strings.HasPrefix(m.Content, "[戳一戳: ") ||
-		(strings.HasPrefix(m.Content, "[给") && strings.Contains(m.Content, "贴了表情:"))
+	return m.Notice || m.Poke || m.ReactionID != ""
 }
 
 func (m Message) Addresses(name string, aliases []string) bool {
@@ -243,8 +264,10 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 				}
 			}
 		case "forward":
-			m.ForwardID = data.Get("id").String()
-			m.Forward = m.ForwardID != ""
+			if !m.Forward {
+				m.ForwardID = data.Get("id").String()
+				m.Forward = m.ForwardID != ""
+			}
 			words.WriteString(text)
 		case "text", "json", "file":
 			words.WriteString(text)

@@ -11,8 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/google/uuid"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 	"golang.org/x/text/cases"
@@ -26,6 +26,61 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+// NoneBot 在首个文本段上取最长命令前缀，只有前缀之后的段属于参数。
+func parseCommand(e *zero.Event) (cmd, rest, reply, target string) {
+	parts := e.Message
+	self := strconv.FormatInt(e.SelfID, 10)
+	addressed := false
+	for len(parts) > 0 {
+		seg := parts[0]
+		if seg.Type == "reply" && reply == "" {
+			reply = seg.Data["id"]
+			parts = parts[1:]
+			// QQ 在引用段后自动附带原作者的 @。
+			if len(parts) > 0 && parts[0].Type == "at" {
+				parts = parts[1:]
+			}
+			continue
+		}
+		if seg.Type == "at" && seg.Data["qq"] == self {
+			addressed = true
+		} else if seg.Type != "text" || strings.TrimSpace(seg.Data["text"]) != "" {
+			break
+		}
+		parts = parts[1:]
+	}
+	if len(parts) == 0 || parts[0].Type != "text" {
+		return
+	}
+	first := strings.TrimLeftFunc(parts[0].Data["text"], unicode.IsSpace)
+	prefix := ""
+	for key, name := range commands {
+		if len(key) > len(prefix) && strings.HasPrefix(first, key) {
+			prefix, cmd = key, name
+		}
+	}
+	if cmd == "" {
+		return
+	}
+	args := parts[1:]
+	rest = strings.TrimSpace(first[len(prefix):] + args.ExtractPlainText())
+	for i, arg := range args {
+		if arg.Type == "reply" && reply == "" {
+			reply = arg.Data["id"]
+		}
+		if cmd != "memory" || arg.Type != "at" || target != "" {
+			continue
+		}
+		id := arg.Data["qq"]
+		trailing := i == len(args)-1 || i == len(args)-2 && args[i+1].Type == "text" && strings.TrimSpace(args[i+1].Data["text"]) == ""
+		if id == self && !addressed && trailing {
+			continue
+		}
+		target = id
+	}
+	return
+}
+
 func (p *Plugin) handle(ctx *zero.Ctx) {
 	e := ctx.Event
 	p.mu.RLock()
@@ -37,19 +92,18 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 	p.mu.RUnlock()
 	defer p.handlers.Done()
 	group := strconv.FormatInt(e.GroupID, 10)
-	if e.PostType == "message" && e.MessageType == "group" {
-		cmd, _, _ := strings.Cut(strings.TrimSpace(e.Message.ExtractPlainText()), " ")
-		if cmd == "memory" || cmd == "查询记忆" {
-			p.query(ctx, group)
+	var cmd, rest, id, target string
+	if e.PostType == "message" {
+		cmd, rest, id, target = parseCommand(e)
+		if e.MessageType == "group" && cmd == "memory" {
+			p.query(ctx, group, target)
 			return
 		}
 	}
-	if e.PostType == "message" && zero.SuperUserPermission(ctx) {
-		text := strings.TrimSpace(e.Message.ExtractPlainText())
-		if group != "0" && (text == "stickerdel" || text == "photodel") {
-			id := e.RawEvent.Get(`message.#(type=="reply").data.id`).String()
+	if cmd != "" && zero.SuperUserPermission(ctx) {
+		if group != "0" && (cmd == "stickerdel" || cmd == "photodel") {
 			if id == "" {
-				if text == "photodel" {
+				if cmd == "photodel" {
 					ctx.Send("用法：回复她发的照片，发 photodel")
 				} else {
 					ctx.Send("用法：回复一条带图的消息，发 stickerdel")
@@ -57,7 +111,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				return
 			}
 			var err error
-			if text == "stickerdel" {
+			if cmd == "stickerdel" {
 				original, lookupErr := action(p.ctx, e.SelfID, "get_msg", map[string]any{"message_id": id})
 				if lookupErr != nil {
 					log.Print(lookupErr)
@@ -76,20 +130,16 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			ctx.Send("已删除")
 			return
 		}
-		if group != "0" && (text == "token统计" || text == "autochat token统计") {
+		if group != "0" && cmd == "token统计" {
 			views, err := p.tokens(group)
 			if err != nil {
 				p.Store.Warningf("统计读取失败: %v", err)
-				ctx.Send("统计读取失败")
-				return
+				views = nil
 			}
 			sections, fallback := cards.TokenStats(views)
 			p.card(ctx, "token_stats", map[string]string{"sections": sections, "date": time.Now().Format("统计至 1 月 2 日 15:04")}, fallback)
 			return
 		}
-		cmd, rest, _ := strings.Cut(text, " ")
-		cmd = cmp.Or(aliases[cmd], cmd)
-		rest = strings.TrimSpace(rest)
 		if group == "0" && slices.Contains([]string{"status", "persona", "group_notes", "reset", "presets", "set_preset"}, cmd) {
 			group, rest, _ = strings.Cut(rest, " ")
 			if group == "" {
@@ -149,7 +199,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 	var m messages.Message
 	if e.PostType == "notice" {
 		user := raw.Get("user_id").String()
-		m = messages.Message{ID: uuid.NewString(), User: user, Name: user, Time: time.Now(), Notice: true}
+		m = messages.Message{User: user, Name: user, Time: time.Now(), Notice: true}
 		if e.UserID == e.SelfID {
 			m.Name = s.Role.Name
 		}
@@ -160,7 +210,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			}
 			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
 			m.ReactionID = raw.Get("message_id").String()
-			if err := s.Reaction(m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
+			if err := s.Reaction(e.SelfID, m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
 				log.Print(err)
 			}
 			return
@@ -210,13 +260,17 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				if sub == "kick" {
 					m.User = op
 					m.Mentions = map[string]string{user: name(user)}
-					m.Content = "[把 " + m.Mentions[user] + " 移出了群聊]"
+					target := m.Mentions[user]
+					if e.UserID == e.SelfID {
+						target = "你"
+					}
+					m.Content = "[把 " + target + " 移出了群聊]"
 				}
 			case "group_ban":
 				m.User = op
 				seconds := raw.Get("duration").Int()
 				if e.UserID == e.SelfID || e.UserID == 0 {
-					s.Mute(time.Duration(seconds) * time.Second)
+					s.SetMute(sub, e.UserID == 0, seconds)
 				}
 				if user == "0" {
 					m.Content = "[关闭了全员禁言]"
@@ -279,7 +333,7 @@ func (p *Plugin) card(ctx *zero.Ctx, page string, fields map[string]string, fall
 	ctx.Send(message.Message{message.ImageBytes(image)})
 }
 
-func (p *Plugin) query(ctx *zero.Ctx, group string) {
+func (p *Plugin) query(ctx *zero.Ctx, group, target string) {
 	p.mu.RLock()
 	s := p.sessions[group]
 	p.mu.RUnlock()
@@ -288,23 +342,18 @@ func (p *Plugin) query(ctx *zero.Ctx, group string) {
 		return
 	}
 	user := strconv.FormatInt(ctx.Event.UserID, 10)
+	target = cmp.Or(target, user)
+	name := cmp.Or(s.MemberName(ctx.Event.SelfID, target, false), target)
 	if wait := s.QuerySlot(user); wait > 0 {
 		ctx.Send(fmt.Sprintf("记忆回溯正在冷却，请约 %d 秒后再试。", max(1, int(wait.Seconds()+.5))))
 		return
-	}
-	target := user
-	for _, segment := range ctx.Event.Message {
-		if segment.Type == "at" {
-			target = segment.Data["qq"]
-			break
-		}
 	}
 	ctx.Send("正在回溯记忆深处...")
 	if s.Role.Name == "" {
 		ctx.Send("本群还没设人设，先 set_preset 吧。")
 		return
 	}
-	name := cmp.Or(s.MemberName(ctx.Event.SelfID, target, false), target)
+
 	page, err := s.Impression(target, name)
 	if err != nil {
 		log.Print(err)
@@ -480,7 +529,11 @@ func (p *Plugin) tokens(group string) (map[string][]cards.Usage, error) {
 	return result, nil
 }
 
-var aliases = map[string]string{
+var commands = map[string]string{
+	"help": "help", "list_groups": "list_groups", "backup_data": "backup_data", "status": "status",
+	"presets": "presets", "set_preset": "set_preset", "persona": "persona", "group_notes": "group_notes", "reset": "reset",
+	"memory": "memory", "查询记忆": "memory", "stickerdel": "stickerdel", "photodel": "photodel",
+	"autochat": "autochat", "token统计": "token统计", "autochat token统计": "token统计",
 	"帮助": "help", "群组列表": "list_groups", "备份数据": "backup_data", "状态": "status",
 	"preset": "presets", "set_presets": "set_preset", "人设": "persona", "群志": "group_notes",
 	"查看群志": "group_notes", "重置": "reset",
@@ -559,9 +612,11 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		if group == "0" {
 			return "", nil
 		}
-		cmd, rest, _ = strings.Cut(rest, " ")
+		cmd, rest = rest, ""
+		if i := strings.IndexFunc(cmd, unicode.IsSpace); i >= 0 {
+			cmd, rest = cmd[:i], strings.TrimSpace(cmd[i:])
+		}
 		cmd = strings.ToLower(cmd)
-		rest = strings.TrimSpace(rest)
 		if cmd != "enable" && cmd != "disable" {
 			return "指令格式错误。请使用: autochat enable [预设] 或 autochat disable", nil
 		}
@@ -593,16 +648,13 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		delete(p.sessions, group)
 		return "Autochat 已在本群禁用", nil
 	case "reset":
-		s.Stop()
 		if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
 			log.Print(err)
 			p.Store.Diagnostic("ERROR", err.Error())
-			return "备份失败，已中止重置；会话、记忆和画像均未清除。", p.restart(group)
+			return "备份失败，已中止重置；会话、记忆和画像均未清除。", nil
 		}
-		err := storage.Reset(p.DB, group)
-		if restartErr := p.restart(group); restartErr != nil {
-			return "", restartErr
-		}
+		next, err := p.Reconfigure(p.ctx, group, "", s, true)
+		p.sessions[group] = next
 		return "已重置会话", err
 	}
 	if cmd == "enable" && s != nil {
@@ -612,7 +664,8 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		return "本群 Autochat 已处于启用状态", nil
 	}
 	presets := config.Presets()
-	if cmd == "enable" && rest == "" {
+	resume := cmd == "enable" && rest == ""
+	if resume {
 		err := p.DB.QueryRow(`SELECT preset FROM nyabot_sessions WHERE id=?`, group).Scan(&rest)
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
@@ -625,41 +678,24 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		return "第一次启用要先选人设。\n" + presetList(presets) + "用法: autochat enable <预设>", nil
 	}
 	requested := rest
-	if _, ok := presets[rest+".json"]; ok {
+	if _, ok := presets[rest+".json"]; !resume && !strings.HasSuffix(rest, ".json") && ok {
 		rest += ".json"
 	}
-	if _, ok := presets[rest]; !ok {
+	if _, ok := presets[rest]; !resume && !ok {
 		if cmd == "enable" {
 			return "不存在的预设: " + rest + "\n" + presetList(presets), nil
 		}
 		return "不存在的预设: " + rest, nil
 	}
-	if s != nil {
-		s.Stop()
+	next, err := p.Reconfigure(p.ctx, group, rest, s, false)
+	if next != nil {
+		p.sessions[group] = next
 	}
-	if err := storage.Enable(p.DB, group, rest); err != nil {
-		if s != nil {
-			if restoreErr := p.restart(group); restoreErr != nil {
-				log.Print(restoreErr)
-			}
-		}
-		return "", err
-	}
-	if err := p.restart(group); err != nil {
+	if err != nil {
 		return "", err
 	}
 	if cmd == "set_preset" {
 		return "预设已加载: " + requested, nil
 	}
 	return "Autochat 已在本群启用，人设：" + rest, nil
-}
-
-func (p *Plugin) restart(group string) error {
-	delete(p.sessions, group)
-	s, err := p.Runtime.Start(p.ctx, group)
-	if err != nil {
-		return err
-	}
-	p.sessions[group] = s
-	return nil
 }

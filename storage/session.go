@@ -23,7 +23,12 @@ func ParseTime(value string) (time.Time, error) {
 	return time.ParseInLocation(time.DateTime, value, time.Local)
 }
 
-func Load(db *sql.DB, group string) (State, error) {
+type sessionReader interface {
+	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func Load(db sessionReader, group string) (State, error) {
 	var s State
 	var read, climbed, spoke, updated string
 	err := db.QueryRow(`
@@ -45,40 +50,36 @@ func Load(db *sql.DB, group string) (State, error) {
 	return s, nil
 }
 
-func Enable(db *sql.DB, group, preset string) error {
-	return Write(db, func(tx *sql.Tx) error {
-		// 切回旧预设时，跳过其他预设在这个群里生活的日期。
-		yesterday := time.Now().AddDate(0, 0, -1).Format(time.DateOnly)
-		_, err := tx.Exec(`UPDATE nyabot_persona_group SET digested_until=?
-			WHERE session_id=? AND preset=? AND digested_until<?
-			AND EXISTS(SELECT 1 FROM nyabot_sessions WHERE id=? AND preset<>?)`,
-			yesterday, group, preset, yesterday, group, preset)
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`
-			INSERT INTO nyabot_sessions(id,preset,chat_summary,group_notes,valence,arousal,dominance,emotion_updated_at)
-			VALUES (?,?,'','',0,0.3,0,?) ON CONFLICT(id) DO UPDATE SET preset=excluded.preset`, group, preset, Stamp(time.Now()))
-		if err != nil {
-			return err
-		}
-		_, err = tx.Exec(`INSERT OR IGNORE INTO nyabot_enabled_groups(group_id) VALUES (?)`, group)
+func Enable(tx *sql.Tx, group, preset string) error {
+	// 切回旧预设时，跳过其他预设在这个群里生活的日期。
+	yesterday := time.Now().AddDate(0, 0, -1).Format(time.DateOnly)
+	_, err := tx.Exec(`UPDATE nyabot_persona_group SET digested_until=?
+		WHERE session_id=? AND preset=? AND digested_until<?
+		AND EXISTS(SELECT 1 FROM nyabot_sessions WHERE id=? AND preset<>?)`,
+		yesterday, group, preset, yesterday, group, preset)
+	if err != nil {
 		return err
-	})
+	}
+	_, err = tx.Exec(`
+		INSERT INTO nyabot_sessions(id,preset,chat_summary,group_notes,valence,arousal,dominance,emotion_updated_at)
+		VALUES (?,?,'','',0,0.3,0,?) ON CONFLICT(id) DO UPDATE SET preset=excluded.preset`, group, preset, Stamp(time.Now()))
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT OR IGNORE INTO nyabot_enabled_groups(group_id) VALUES (?)`, group)
+	return err
 }
 
-func Reset(db *sql.DB, group string) error {
-	return Write(db, func(tx *sql.Tx) error {
-		for _, table := range []string{"memories", "user_profiles", "global_messages", "persona_group", "threads"} {
-			if _, err := tx.Exec("DELETE FROM nyabot_"+table+" WHERE session_id=?", group); err != nil {
-				return err
-			}
+func Reset(tx *sql.Tx, group string) error {
+	for _, table := range []string{"memories", "user_profiles", "global_messages", "persona_group", "threads"} {
+		if _, err := tx.Exec("DELETE FROM nyabot_"+table+" WHERE session_id=?", group); err != nil {
+			return err
 		}
-		_, err := tx.Exec(`UPDATE nyabot_sessions SET valence=0,arousal=0.3,dominance=0,emotion_updated_at=?,
-			chat_summary='',group_notes='',last_read_time=NULL,last_speak_time=NULL,climbed_until=NULL,
-			notes_summarized_until=NULL,episodes_until=NULL WHERE id=?`, Stamp(time.Now()), group)
-		return err
-	})
+	}
+	_, err := tx.Exec(`UPDATE nyabot_sessions SET valence=0,arousal=0.3,dominance=0,emotion_updated_at=?,
+		chat_summary='',group_notes='',last_read_time=NULL,last_speak_time=NULL,climbed_until=NULL,
+		notes_summarized_until=NULL,episodes_until=NULL WHERE id=?`, Stamp(time.Now()), group)
+	return err
 }
 
 func SaveMessage(db *sql.DB, group string, m messages.Message) error {
@@ -89,7 +90,7 @@ func SaveMessage(db *sql.DB, group string, m messages.Message) error {
 	return err
 }
 
-func History(db *sql.DB, group string, before time.Time, limit int) ([]messages.Message, error) {
+func History(db sessionReader, group string, before time.Time, limit int) ([]messages.Message, error) {
 	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time<? ORDER BY time DESC,id DESC LIMIT ?`, group, Stamp(before), limit)
 	if err != nil {
