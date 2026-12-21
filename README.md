@@ -140,6 +140,9 @@ Go 1.26。配置、预设、数据、备份和缓存都相对进程工作目录�
 
 根目录的 `go.mod` 定义模块名和全部依赖（不在本插件仓库内，完整内容如下）：
 
+<details>
+<summary>go.mod</summary>
+
 ```go
 module autochat
 
@@ -153,6 +156,7 @@ require (
 	github.com/gen2brain/webp v0.6.4
 	github.com/google/uuid v1.6.0
 	github.com/kettek/apng v0.0.0-20250827064933-2bb5f5fcf253
+	github.com/mattn/go-isatty v0.0.20
 	github.com/openai/openai-go/v3 v3.74.0
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/rs/zerolog v1.35.1
@@ -174,7 +178,6 @@ require (
 	github.com/fumiama/orbyte v0.0.0-20251002065953-3bb358367eb5 // indirect
 	github.com/go-json-experiment/json v0.0.0-20260213210345-44df1a37e875 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
-	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/tidwall/match v1.1.1 // indirect
@@ -188,6 +191,145 @@ require (
 	modernc.org/memory v1.11.0 // indirect
 )
 ```
+
+</details>
+
+宿主入口 `cmd/autochat/main.go` 读取宿主配置、启动 OneBot 反向 WebSocket 并加载本插件（同样不在本插件仓库内，完整内容如下）：
+
+<details>
+<summary>cmd/autochat/main.go</summary>
+
+```go
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/mattn/go-isatty"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
+	"github.com/sirupsen/logrus"
+	zero "github.com/wdvxdr1123/ZeroBot"
+	"github.com/wdvxdr1123/ZeroBot/driver"
+
+	"autochat/plugins/nyaturingtest"
+)
+
+func main() {
+	setupLogging()
+	if err := run(); err != nil {
+		log.Fatal().Err(err).Msg("启动失败")
+	}
+}
+
+var lineEscaper = strings.NewReplacer("\r", `\r`, "\n", `\n`)
+
+func setupLogging() {
+	writer := zerolog.ConsoleWriter{
+		Out:        os.Stderr,
+		TimeFormat: "2006-01-02 15:04:05",
+		NoColor:    !isatty.IsTerminal(os.Stderr.Fd()) && !isatty.IsCygwinTerminal(os.Stderr.Fd()),
+		// ConsoleWriter 不转义消息里的换行，多行消息会把一条日志拆成多行。
+		FormatMessage: func(i interface{}) string {
+			if i == nil || i == "" {
+				return ""
+			}
+			return lineEscaper.Replace(fmt.Sprintf("%s", i))
+		},
+	}
+	log.Logger = zerolog.New(writer).With().Timestamp().Logger().Level(zerolog.InfoLevel)
+
+	// ZeroBot 内部使用 logrus，转发到 zerolog 统一输出格式和级别
+	logrus.SetOutput(io.Discard)
+	logrus.AddHook(logrusHook{})
+}
+
+type logrusHook struct{}
+
+func (logrusHook) Levels() []logrus.Level { return logrus.AllLevels }
+
+func (logrusHook) Fire(entry *logrus.Entry) error {
+	level := zerolog.InfoLevel
+	switch entry.Level {
+	case logrus.TraceLevel:
+		level = zerolog.TraceLevel
+	case logrus.DebugLevel:
+		level = zerolog.DebugLevel
+	case logrus.WarnLevel:
+		level = zerolog.WarnLevel
+	case logrus.ErrorLevel:
+		level = zerolog.ErrorLevel
+	case logrus.FatalLevel:
+		level = zerolog.FatalLevel
+	case logrus.PanicLevel:
+		level = zerolog.PanicLevel
+	}
+	event := log.WithLevel(level)
+	for key, value := range entry.Data {
+		event = event.Interface(key, value)
+	}
+	event.Msg(entry.Message)
+	return nil
+}
+
+func run() error {
+	data, err := os.ReadFile("config/config.json")
+	if err != nil {
+		return err
+	}
+	var cfg struct {
+		Listen      string  `json:"listen"`
+		AccessToken string  `json:"access_token"`
+		SuperUsers  []int64 `json:"super_users"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("解析 config/config.json: %w", err)
+	}
+	host, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil || host == "" || port == "" || port == "0" {
+		return fmt.Errorf("listen 需指定主机和端口，例如 127.0.0.1:12451")
+	}
+
+	// ZeroBot v1.8.2 监听失败时会每 3ms 重试，启动前先检查地址是否可用。
+	listener, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	if err := listener.Close(); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	plugin, err := nyaturingtest.Start(ctx)
+	if errors.Is(err, nyaturingtest.ErrUnconfigured) {
+		log.Warn().Err(err).Msg("聊天插件未启动")
+	} else if err != nil {
+		return err
+	} else {
+		defer plugin.Close()
+	}
+	server := driver.NewWebSocketServer(16, "ws://"+cfg.Listen, cfg.AccessToken)
+	zero.Run(&zero.Config{
+		Driver:          []zero.Driver{server},
+		KeepAtMeMessage: true,
+		SuperUsers:      cfg.SuperUsers,
+	})
+	<-ctx.Done()
+	return nil
+}
+```
+
+</details>
 
 宿主和插件在同一个模块里，插件内部的 import 路径以模块名开头，比如 `autochat/plugins/nyaturingtest/storage`。
 
