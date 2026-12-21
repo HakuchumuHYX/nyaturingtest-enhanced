@@ -11,6 +11,8 @@
 [nonebot-plugin-nyaturingtest](https://github.com/shadow3aaa/nonebot-plugin-nyaturingtest) 二次开发，
 用 Go 重写为 ZeroBot 插件，对话模型、Embedding 和 Rerank 都通过 HTTP 接口调用，云端或本地部署的都行。
 
+如果想看原先的 Python 版本，请看分支 python-legacy。
+
 想先装起来试试，直接看[快速开始](#快速开始)。
 
 ## 聊起来是什么样
