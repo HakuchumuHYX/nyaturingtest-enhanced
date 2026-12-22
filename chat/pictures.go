@@ -12,9 +12,9 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-// waitPictures 等待本轮图片描述完成，最长 15 秒，超时后先用占位文本继续处理。
+// waitPictures 等待本轮图片描述完成，最长 30 秒，超时后先用占位文本继续处理。
 func (s *Session) waitPictures(batch []messages.Message) {
-	timer := time.NewTimer(15 * time.Second)
+	timer := time.NewTimer(30 * time.Second)
 	defer timer.Stop()
 	for _, m := range batch {
 		if m.CaptionDone == nil {
