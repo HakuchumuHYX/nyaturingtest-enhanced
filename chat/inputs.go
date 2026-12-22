@@ -70,7 +70,12 @@ func (s *Session) refreshGroupInfo() string {
 	s.mu.Lock()
 	s.groupInfoAt = time.Now()
 	s.mu.Unlock()
-	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": s.ID, "no_cache": true})
+	gid, err := s.groupID()
+	if err != nil {
+		s.Store.Warningf("%v", err)
+		return ""
+	}
+	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": gid, "no_cache": true})
 	if err != nil {
 		s.Store.Warningf("%v", err)
 		info = ""

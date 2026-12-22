@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -291,6 +292,9 @@ func (s *Session) Overview() map[string]any {
 	mood := settle(s.state, now)
 	for i, v := range mood {
 		mood[i] = math.RoundToEven(v*100) / 100
+		if mood[i] == 0 {
+			mood[i] = 0
+		}
 	}
 	return map[string]any{
 		"id": s.ID, "name": s.Role.Name, "preset": s.state.Preset, "worker_alive": s.ctx.Err() == nil,
@@ -298,6 +302,10 @@ func (s *Session) Overview() map[string]any {
 		"last_message_ms": last, "muted_until_ms": muted, "summary": s.state.Summary, "mood": Mood(s.state, false),
 		"emotion": map[string]float64{"valence": mood[0], "arousal": mood[1], "dominance": mood[2]},
 	}
+}
+
+func (s *Session) groupID() (int64, error) {
+	return strconv.ParseInt(s.ID, 10, 64)
 }
 
 func (s *Session) spawn(task func()) {

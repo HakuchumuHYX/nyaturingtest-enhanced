@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/rs/zerolog/log"
+	"github.com/tidwall/gjson"
 	zero "github.com/wdvxdr1123/ZeroBot"
 	"github.com/wdvxdr1123/ZeroBot/message"
 	"golang.org/x/text/cases"
@@ -92,7 +93,7 @@ func (p *Plugin) deleteStickers(self int64, group, id string) string {
 		return "获取原消息失败"
 	}
 	var removed, blocked, failed, dbFailed int
-	for _, seg := range original.Get("message").Array() {
+	for _, seg := range messages.Segments(original) {
 		if seg.Get("type").Str != "image" {
 			continue
 		}
@@ -462,8 +463,10 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		return
 	}
 	state := s.Snapshot()
-	info, err := p.Action(p.ctx, ctx.Event.SelfID, "get_group_info", map[string]any{"group_id": group})
-	if err != nil {
+	var info gjson.Result
+	if gid, err := strconv.ParseInt(group, 10, 64); err != nil {
+		p.Store.Warningf("获取群名失败: %v", err)
+	} else if info, err = p.Action(p.ctx, ctx.Event.SelfID, "get_group_info", map[string]any{"group_id": gid}); err != nil {
 		p.Store.Warningf("获取群名失败: %v", err)
 	}
 	name := cmp.Or(info.Get("group_name").Str, "群 "+group)
@@ -619,7 +622,9 @@ func (p *Plugin) tokens(group string) (map[string][]cards.Usage, error) {
 			usage.Output += output
 			usage.Reasoning += reasoning
 		}
-		if err := rows.Err(); err != nil {
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
 			return nil, err
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -37,7 +38,8 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		return gjson.Result{}, webconsole.HTTPError(res.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return gjson.Result{}, webconsole.HTTPError(res.StatusCode, string(raw))
 	}
 	var raw json.RawMessage
 	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {

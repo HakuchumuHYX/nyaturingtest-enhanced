@@ -2,12 +2,12 @@
 package llm
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"regexp"
@@ -225,7 +225,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 			}
 			var api *openai.Error
 			if errors.As(err, &api) {
-				failure := webconsole.HTTPError(api.StatusCode)
+				failure := webconsole.HTTPError(api.StatusCode, cmp.Or(api.Message, api.RawJSON()))
 				c.last.Store(failure)
 				if api.StatusCode == 429 {
 					c.resume.Store(time.Now().Add(30 * time.Second).UnixMilli())
@@ -234,7 +234,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 					return result, failure
 				}
 				err = failure
-			} else if webconsole.ErrorKind(err) == "network_error" || errors.Is(err, io.EOF) {
+			} else if webconsole.ErrorKind(err) == "network_error" {
 				err = c.failure("network_error", err)
 			} else {
 				return result, c.failure("invalid_response", err)

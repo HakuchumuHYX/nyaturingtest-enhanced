@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -183,7 +184,6 @@ func (s *Store) diagnostic(level, message string) {
 }
 
 // CallError 把失败归类为固定分类供统计使用，原始错误保留用于诊断。
-// 调用统计使用固定分类，详细原因只用于诊断。
 type CallError struct {
 	Kind string
 	Err  error
@@ -195,15 +195,23 @@ func (e *CallError) Error() string { return e.Kind + ": " + e.Err.Error() }
 // Unwrap 支持 errors.Is/As 检查底层错误。
 func (e *CallError) Unwrap() error { return e.Err }
 
-// HTTPError 按 HTTP 状态码构造限流、服务端错误或一般 API 错误分类。
-func HTTPError(status int) *CallError {
+// HTTPError 按 HTTP 状态码构造限流、服务端错误或一般 API 错误分类，并附带截断后的上游响应摘要。
+func HTTPError(status int, body string) *CallError {
 	kind := "api_error"
 	if status == 429 {
 		kind = "rate_limit"
 	} else if status >= 500 {
 		kind = "server_error"
 	}
-	return &CallError{Kind: kind, Err: fmt.Errorf("HTTP %d", status)}
+	msg := fmt.Sprintf("HTTP %d", status)
+	if detail := strings.Join(strings.Fields(body), " "); detail != "" {
+		runes := []rune(detail)
+		if len(runes) > 300 {
+			detail = string(runes[:300]) + "..."
+		}
+		msg += ": " + detail
+	}
+	return &CallError{Kind: kind, Err: errors.New(msg)}
 }
 
 // ErrorKind 把任意错误归类为统计用的错误类型字符串。
@@ -217,16 +225,16 @@ func ErrorKind(err error) string {
 		return call.Kind
 	case errors.Is(err, context.Canceled):
 		return "cancelled"
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &network):
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.As(err, &network):
 		return "network_error"
 	default:
 		return "invalid_response"
 	}
 }
 
-// Call 记录一次模型或外部服务调用，失败时同时写入诊断详情。
+// Call 记录一次模型或外部服务调用，失败时同时写入诊断详情；主动取消不计入失败统计。
 func (s *Store) Call(endpoint, model, group string, start time.Time, err error) {
-	if s == nil {
+	if s == nil || errors.Is(err, context.Canceled) {
 		return
 	}
 	now := time.Now()

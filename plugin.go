@@ -87,7 +87,7 @@ func Start(parent context.Context) (*Plugin, error) {
 	rt.Images = &images.Library{DB: db, HTTP: client, Model: rt.Background, Settings: cfg}
 	p := &Plugin{
 		Runtime: rt, ctx: ctx, cancel: cancel, client: client,
-		jobs:     cron.New(cron.WithChain(cron.SkipIfStillRunning(cron.DefaultLogger))),
+		jobs:     cron.New(cron.WithChain(cron.SkipIfStillRunning(cronLogger{}))),
 		sessions: make(map[string]*chat.Session),
 		started:  time.Now(),
 	}
@@ -137,6 +137,16 @@ func Start(parent context.Context) (*Plugin, error) {
 	p.handlers.Go(func() { p.Images.BackfillStickers(p.ctx) })
 	log.Info().Msgf("nyaturingtest 已加载 %d 个启用群", len(p.sessions))
 	return p, nil
+}
+
+type cronLogger struct{}
+
+func (cronLogger) Info(msg string, keysAndValues ...any) {
+	log.Info().Fields(keysAndValues).Msg(msg)
+}
+
+func (cronLogger) Error(err error, msg string, keysAndValues ...any) {
+	log.Error().Err(err).Fields(keysAndValues).Msg(msg)
 }
 
 func getBot(self int64) *zero.Ctx {

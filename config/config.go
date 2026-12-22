@@ -102,10 +102,27 @@ func Load() (*Settings, error) {
 	if int64(s.Background.ContextTokens) <= s.Background.MaxTokens {
 		return nil, fmt.Errorf("background.context_tokens 必须大于 max_tokens")
 	}
+	s.Embedding.URL = strings.TrimSpace(s.Embedding.URL)
+	s.Embedding.Key = strings.TrimSpace(s.Embedding.Key)
+	if (s.Embedding.Key != "" || s.Embedding.URL != "") && s.Embedding.Timeout <= 0 {
+		return nil, fmt.Errorf("embedding.timeout 必须大于 0")
+	}
+	s.Rerank.URL = strings.TrimRight(strings.TrimSpace(s.Rerank.URL), "/")
+	s.Rerank.Key = strings.TrimSpace(s.Rerank.Key)
+	if (s.Rerank.Key != "" || s.Rerank.URL != "") && s.Rerank.Timeout <= 0 {
+		return nil, fmt.Errorf("rerank.timeout 必须大于 0")
+	}
 	s.Search.URL = strings.TrimSpace(s.Search.URL)
 	s.Search.Key = strings.TrimSpace(s.Search.Key)
 	if s.Search.URL == "" {
 		return nil, fmt.Errorf("web_search.base_url 不能为空")
+	}
+	if s.Search.Key != "" && s.Search.Timeout <= 0 {
+		return nil, fmt.Errorf("web_search.timeout 必须大于 0")
+	}
+	s.Image.Model = strings.TrimSpace(s.Image.Model)
+	if s.Image.Model != "" && s.Image.Timeout <= 0 {
+		return nil, fmt.Errorf("image.timeout 必须大于 0")
 	}
 	switch s.Image.Provider {
 	case "openai", "ark", "google":

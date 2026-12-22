@@ -191,7 +191,8 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 		return nil, Blocked
 	}
 	if resp.StatusCode/100 != 2 {
-		return nil, webconsole.HTTPError(resp.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, webconsole.HTTPError(resp.StatusCode, string(raw))
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -238,7 +239,8 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 	}
 	defer res.Body.Close()
 	if res.StatusCode/100 != 2 {
-		return nil, webconsole.HTTPError(res.StatusCode)
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return nil, webconsole.HTTPError(res.StatusCode, string(raw))
 	}
 	data, err := io.ReadAll(res.Body)
 	if err == nil && len(data) == 0 {

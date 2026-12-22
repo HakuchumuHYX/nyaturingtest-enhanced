@@ -232,8 +232,8 @@ func jpegBytes(img image.Image, quality int) ([]byte, error) {
 	return out.Bytes(), err
 }
 
-// Chat 只看原图首帧。描述请求可能比看群等待时间更长，先把原图交给会话。
 // Prepare 校验图片像素，按最长边 1280 缩放并编码为 data URL，返回扩展名。
+// Chat 只看原图首帧；描述请求可能比看群等待时间更长，先把原图交给会话。
 func Prepare(data []byte) (llm.Image, string, error) {
 	img, ext, err := decode(data, true)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -88,7 +89,7 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 				}
 				break
 			}
-			text := fmt.Sprintf("%.0f～%.0f°C %s", low.Float(), high.Float(), weatherCodes[code.Int()])
+			text := fmt.Sprintf("%d～%d°C %s", roundTemp(low.Float()), roundTemp(high.Float()), weatherCodes[code.Int()])
 			if rain := daily.Get("precipitation_probability_max" + index).Int(); rain > 0 {
 				text += fmt.Sprintf("（降水概率 %d%%）", rain)
 			}
@@ -115,5 +116,7 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 		store.Warningf("天气预报缺少今天或明天的数据")
 		return ""
 	}
-	return fmt.Sprintf("%s，现在 %.0f°C %s，体感 %.0f°C；今天 %s；明天 %s", city, temp.Float(), weatherCodes[code.Int()], apparent.Float(), first, next)
+	return fmt.Sprintf("%s，现在 %d°C %s，体感 %d°C；今天 %s；明天 %s", city, roundTemp(temp.Float()), weatherCodes[code.Int()], roundTemp(apparent.Float()), first, next)
 }
+
+func roundTemp(v float64) int { return int(math.RoundToEven(v)) }

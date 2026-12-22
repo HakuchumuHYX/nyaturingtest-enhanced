@@ -104,7 +104,12 @@ func (s *Session) MemberName(self int64, id string, known bool) string {
 		s.Store.Warningf("%v", err)
 		return ""
 	}
-	info, err := s.Action(s.ctx, self, "get_group_member_info", map[string]any{"group_id": s.ID, "user_id": uid})
+	gid, err := s.groupID()
+	if err != nil {
+		s.Store.Warningf("%v", err)
+		return ""
+	}
+	info, err := s.Action(s.ctx, self, "get_group_member_info", map[string]any{"group_id": gid, "user_id": uid})
 	if err != nil {
 		s.Store.Warningf("%v", err)
 		return ""
@@ -334,7 +339,12 @@ func (s *Session) actions(self int64, a turnActions) {
 		}
 	}
 	if a.pokeID != 0 && s.canSend() {
-		if _, err := s.Action(s.ctx, self, "group_poke", map[string]any{"group_id": s.ID, "user_id": a.pokeID}); err != nil {
+		gid, err := s.groupID()
+		if err != nil {
+			s.Store.Warningf("戳一戳失败: %v", err)
+			return
+		}
+		if _, err := s.Action(s.ctx, self, "group_poke", map[string]any{"group_id": gid, "user_id": a.pokeID}); err != nil {
 			s.Store.Warningf("戳一戳失败: %v", err)
 		}
 	}

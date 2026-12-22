@@ -95,26 +95,31 @@ func (p *Plugin) records(query string, args ...any) ([]map[string]any, error) {
 
 func (p *Plugin) groupNames(refresh bool) map[string]any {
 	p.namesMu.Lock()
-	defer p.namesMu.Unlock()
+	cached := p.names
 	if !refresh || time.Since(p.namesAt) < 10*time.Minute {
-		return p.names
+		p.namesMu.Unlock()
+		return cached
 	}
 	var self int64
 	zero.RangeBot(func(id int64, _ *zero.Ctx) bool { self = id; return false })
 	if self == 0 {
-		return p.names
+		p.namesMu.Unlock()
+		return cached
 	}
 	p.namesAt = time.Now()
+	p.namesMu.Unlock()
 	data, err := p.Action(p.ctx, self, "get_group_list", nil)
 	if err != nil {
 		p.Store.Warningf("拉取群名失败: %v", err)
-		return p.names
+		return cached
 	}
 	names := map[string]any{}
 	for _, g := range data.Array() {
 		names[g.Get("group_id").String()] = g.Get("group_name").Str
 	}
+	p.namesMu.Lock()
 	p.names = names
+	p.namesMu.Unlock()
 	return names
 }
 
@@ -203,7 +208,7 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 			"life":     `SELECT key AS preset,changes FROM nyabot_persona_history WHERE scope='life' AND date=? ORDER BY id`,
 			"groups":   `SELECT substr(key,1,instr(key,':')-1) AS session_id,changes FROM nyabot_persona_history WHERE scope='group' AND date=? ORDER BY id`,
 			"diary":    `SELECT preset,json_extract(value,'$.text') AS text FROM nyabot_persona_status,json_each(diary) WHERE json_extract(value,'$.day')=?`,
-			"journals": `SELECT session_id,substr(value,7) AS text FROM nyabot_persona_group,json_each(journal) WHERE substr(value,1,5)=substr(?,6)`,
+			"journals": `SELECT session_id,substr(value,7) AS text FROM nyabot_persona_group,json_each(journal) WHERE substr(value,1,6)=substr(?,6)||' '`,
 		} {
 			rows, err := p.records(sql, day)
 			if err != nil {
@@ -220,6 +225,7 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 	}
 	s := p.sessions[id]
 	p.mu.RUnlock()
+	slices.SortFunc(groups, func(a, b *chat.Session) int { return cmp.Compare(a.ID, b.ID) })
 	if path == "groups/{id}" {
 		if s == nil {
 			return map[string]string{"detail": "这个群没有启用 autochat"}, 404, nil
@@ -249,8 +255,12 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 			}
 			count := 0
 			for _, row := range rows {
+				bucket := row["bucket"].(int64)
+				if bucket < 0 || bucket >= int64(len(buckets)) {
+					continue
+				}
 				n := int(row["n"].(int64))
-				buckets[row["bucket"].(int64)] = n
+				buckets[bucket] = n
 				count += n
 			}
 			spoke, err := p.records(`SELECT cast(m.time AS text) AS t FROM nyabot_global_messages m
@@ -338,6 +348,7 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 		}
 		roles = append(roles, role)
 	}
+	slices.SortFunc(roles, func(a, b map[string]any) int { return cmp.Compare(a["preset"].(string), b["preset"].(string)) })
 	out := map[string]any{"groups": cards, "personas": roles, "now_ms": now.UnixMilli()}
 	if path == "activity" {
 		out["day_start_ms"] = day.UnixMilli()
@@ -348,6 +359,7 @@ func (p *Plugin) view(path string, r *http.Request) (any, int, error) {
 	}
 	bots := []string{}
 	zero.RangeBot(func(id int64, _ *zero.Ctx) bool { bots = append(bots, fmt.Sprint(id)); return true })
+	slices.Sort(bots)
 	out["bots"] = bots
 	out["started_at_ms"] = p.started.UnixMilli()
 	out["llm"] = []any{p.Chat.Status(), p.Feedback.Status(), p.Background.Status()}
@@ -427,7 +439,11 @@ func (p *Plugin) affinityTop(group string, now time.Time) ([]map[string]any, err
 			return nil, err
 		}
 		row["name"] = cmp.Or(name, id)
-		row["affinity"] = math.RoundToEven(row["affinity"].(float64))
+		affinity := math.RoundToEven(row["affinity"].(float64))
+		if affinity == 0 {
+			affinity = 0
+		}
+		row["affinity"] = affinity
 		last, _ := row["last"].(string)
 		row["last_ms"] = isoMillis(last)
 		delete(row, "last")

@@ -26,7 +26,7 @@ import (
 
 const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
 
-// 读取数据库失败需上报，外部召回和向量异常允许印象查询降级。
+// RecallError 表示外部召回或向量异常，允许印象查询降级；数据库错误需直接上报。
 type RecallError struct{ error }
 
 // Index 按群懒加载记忆向量索引；首次检索时读取该群全部带向量的记忆，代际变化后重新加载。

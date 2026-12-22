@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,6 +24,7 @@ var backupLock sync.Mutex
 func Backup(db *sql.DB, dir string) error {
 	backupLock.Lock()
 	defer backupLock.Unlock()
+	start := time.Now()
 	if err := os.MkdirAll(config.BackupDir, 0700); err != nil {
 		return err
 	}
@@ -36,7 +38,18 @@ func Backup(db *sql.DB, dir string) error {
 		}
 	}()
 	snapshot := filepath.Join(stage, "nyabot.sqlite")
-	if _, err = db.Exec(`VACUUM INTO ?`, snapshot); err != nil {
+	source, err := filepath.Abs(filepath.Join(dir, "nyabot.sqlite"))
+	if err != nil {
+		return err
+	}
+	uri := url.URL{Scheme: "file", Path: source}
+	snapDB, err := sql.Open("sqlite", uri.String()+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	snapDB.SetMaxOpenConns(1)
+	_, vacuumErr := snapDB.Exec(`VACUUM INTO ?`, snapshot)
+	if err := errors.Join(vacuumErr, snapDB.Close()); err != nil {
 		return err
 	}
 	archive := filepath.Join(stage, "backup.zip")
@@ -56,9 +69,6 @@ func Backup(db *sql.DB, dir string) error {
 		if err != nil {
 			return err
 		}
-		if name == "nyabot.sqlite" {
-			path = snapshot
-		}
 		if strings.HasPrefix(name, "nyabot.sqlite-") {
 			return nil
 		}
@@ -66,11 +76,28 @@ func Backup(db *sql.DB, dir string) error {
 		case ".ttf", ".otf", ".ttc":
 			return nil
 		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if name == "nyabot.sqlite" {
+			path = snapshot
+			info, err = os.Stat(snapshot)
+			if err != nil {
+				return err
+			}
+		}
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		header.Name = filepath.ToSlash(name)
+		header.Method = zip.Deflate
 		file, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		dst, err := writer.Create(filepath.ToSlash(name))
+		dst, err := writer.CreateHeader(header)
 		if err == nil {
 			_, err = io.Copy(dst, file)
 		}
@@ -84,6 +111,7 @@ func Backup(db *sql.DB, dir string) error {
 	if err = os.Rename(archive, dest); err != nil {
 		return err
 	}
+	log.Info().Str("file", dest).Int64("elapsed_ms", time.Since(start).Milliseconds()).Msg("数据备份完成")
 	old, err := filepath.Glob(filepath.Join(config.BackupDir, "nyabot_backup_*.zip"))
 	if err != nil {
 		log.Error().Err(err).Msg("查找旧备份失败")
@@ -91,16 +119,22 @@ func Backup(db *sql.DB, dir string) error {
 	for _, name := range old {
 		if name != dest {
 			if err := os.Remove(name); err != nil {
-				log.Error().Err(err).Msg("删除旧备份失败")
+				log.Error().Err(err).Str("file", name).Msg("删除旧备份失败")
+			} else {
+				log.Info().Str("file", name).Msg("已删除旧备份")
 			}
 		}
 	}
 	// 清理失败不影响已完成的备份和随后执行的重置。
-	if _, err = db.Exec(`DELETE FROM nyabot_global_messages WHERE time<?`, Stamp(now.AddDate(0, 0, -180))); err != nil {
+	if res, err := db.Exec(`DELETE FROM nyabot_global_messages WHERE time<?`, Stamp(now.AddDate(0, 0, -180))); err != nil {
 		log.Warn().Err(err).Msg("清理过期全局消息失败")
+	} else if n, err := res.RowsAffected(); err == nil && n > 0 {
+		log.Info().Int64("deleted", n).Msg("已清理过期全局消息")
 	}
-	if _, err = db.Exec(`DELETE FROM nyabot_token_usage WHERE timestamp<?`, Stamp(now.AddDate(0, 0, -90))); err != nil {
+	if res, err := db.Exec(`DELETE FROM nyabot_token_usage WHERE timestamp<?`, Stamp(now.AddDate(0, 0, -90))); err != nil {
 		log.Warn().Err(err).Msg("清理过期 token 用量失败")
+	} else if n, err := res.RowsAffected(); err == nil && n > 0 {
+		log.Info().Int64("deleted", n).Msg("已清理过期 token 用量")
 	}
 	return nil
 }
