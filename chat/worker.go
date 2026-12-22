@@ -142,7 +142,13 @@ func (s *Session) refreshMessages(previous, unread []messages.Message, focus int
 	if focus < 0 {
 		return nil
 	}
-	return slices.Clone(s.originals[unread[focus].ID])
+	var inputs []llm.Image
+	for _, img := range s.originals[unread[focus].ID] {
+		if img.URL != "" {
+			inputs = append(inputs, img)
+		}
+	}
+	return inputs
 }
 
 func (s *Session) chatMessages(fields map[string]any, previous, unread []messages.Message, focus int) []llm.Image {
