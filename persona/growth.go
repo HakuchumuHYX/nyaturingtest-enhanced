@@ -758,6 +758,7 @@ func (t *Timeline) generateDayGrowth(ctx context.Context, preset string, role co
 		"previous":  cmp.Or(strings.Join(previous[max(0, len(previous)-7):], "\n"), "(无)"),
 		"next_days": prompts.NextDays(day), "timeline": strings.Join(segments, "\n"),
 		"life_facts": cmp.Or(bullets(dayFacts), "(无)"), "wishes": cmp.Or(bullets(wishes), "(无)"),
+		"feed": cmp.Or(strings.Join(status.RecentFeed(), "\n"), "(无)"),
 		"plan": cmp.Or(status.Plan, "(无)"), "weather": "(不知道)",
 	}
 	out := dayGrowth{
