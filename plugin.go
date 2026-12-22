@@ -200,9 +200,9 @@ func (p *Plugin) tick() {
 	}
 	p.mu.RUnlock()
 	var decisions sync.WaitGroup
-	for _, s := range groups {
+	for preset, s := range groups {
 		decisions.Go(func() {
-			if err := p.Timeline.Decide(p.ctx, s.Snapshot(), s.Role, false); err != nil && !errors.Is(err, context.Canceled) {
+			if err := p.Timeline.Decide(p.ctx, preset, s.Role, false); err != nil && !errors.Is(err, context.Canceled) {
 				p.Store.Warningf("定时更新人设状态失败: %v", err)
 			}
 		})

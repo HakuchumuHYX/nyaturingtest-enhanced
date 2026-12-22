@@ -24,7 +24,10 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-var messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
+var (
+	messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
+	errAway       = errors.New("角色已离开，暂停本轮看群")
+)
 
 // decide 根据被叫、对话延续、戳一戳和节奏决定本轮是否看群，以及需要的发言意愿门槛。
 func (s *Session) decide(unread []messages.Message, now time.Time, state storage.State) (string, float64, time.Duration) {
@@ -83,7 +86,7 @@ func (s *Session) statusFields(fields map[string]any, preset string, previousLoo
 		return status, err
 	}
 	if status.Current().Get("mode").Str == "away" {
-		return status, errors.New("角色已离开，暂停本轮看群")
+		return status, errAway
 	}
 	fields["today"], _ = status.Lines()
 	fields["plan"] = status.Plan
@@ -223,7 +226,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 			}
 		}
 		if len(calls) > 0 {
-			s.Timeline.NoteCalls(state, s.Role, calls)
+			s.Timeline.NoteCalls(state.Preset, s.Role, calls)
 		}
 		return 0
 	}
@@ -263,8 +266,11 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	if !glancing && skipped > 0 {
 		if err := s.climb(self, after, before, previousLook); err != nil {
+			if errors.Is(err, errAway) || s.ctx.Err() != nil {
+				return 0
+			}
 			s.Store.Warningf("爬楼失败: %v", err)
-			return 0
+			return 180 * time.Second
 		}
 		state = s.Snapshot()
 	}
@@ -285,16 +291,22 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
-		log.Error().Err(err).Msg("请求反馈失败")
-		if threads.Items == nil || s.ctx.Err() != nil {
+		if errors.Is(err, errAway) || s.ctx.Err() != nil {
 			return 0
+		}
+		log.Error().Err(err).Msg("请求反馈失败")
+		if threads.Items == nil {
+			return 180 * time.Second
 		}
 	}
 	s.refreshMessages(nil, unread, -1)
 	valid, err := s.apply(unread, feedback, false, glancing)
 	if err != nil {
+		if s.ctx.Err() != nil {
+			return 0
+		}
 		s.Store.Warningf("保存看群状态失败: %v", err)
-		return 0
+		return 180 * time.Second
 	}
 	selfShare := share(history, s.Role.Name, now)
 	speak := trigger == "relevant"
@@ -331,6 +343,9 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	log.Info().Str("group", s.ID).Str("trigger", trigger).Int("unread", count).Interface("willing", willing).Float64("threshold", threshold).Float64("self_share", selfShare).Bool("muted", muted).Bool("speak", speak).Msg("speak_decision")
 	if !speak {
 		s.actions(self, actions)
+		if !valid {
+			return 180 * time.Second
+		}
 		return 0
 	}
 	state = s.Snapshot()
@@ -398,7 +413,9 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	status, err = s.statusFields(fields, state.Preset, previousLook)
 	if err != nil {
-		s.Store.Warningf("刷新人设失败: %v", err)
+		if !errors.Is(err, errAway) && s.ctx.Err() == nil {
+			s.Store.Warningf("刷新人设失败: %v", err)
+		}
 		return 0
 	}
 	fields["diary"] = status.ChatDiary(threads.Since)
@@ -490,7 +507,7 @@ func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhot
 		} else if target := strings.TrimSpace(rawTarget.Str); target != "" {
 			id, err := strconv.ParseInt(target, 10, 64)
 			if err != nil {
-				log.Warn().Err(err).Str("target", target).Msg("解析目标用户失败")
+				log.Warn().Err(err).Str("target", target).Msg("解析引用消息 ID 失败")
 			} else if id != 0 {
 				r.target = strconv.FormatInt(id, 10)
 			}

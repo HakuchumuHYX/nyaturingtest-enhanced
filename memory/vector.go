@@ -73,7 +73,7 @@ func (index *Index) load() error {
 		return err
 	}
 	defer rows.Close()
-	items := []record{}
+	items := make([]record, 0, total)
 	var vectors []float32
 	dim := 0
 	for rows.Next() {

@@ -188,23 +188,31 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 				return err
 			}
 		}
+		replaced := map[string]bool{}
+		for _, item := range items {
+			if item.replaces == "" {
+				continue
+			}
+			if _, checked := replaced[item.replaces]; checked {
+				continue
+			}
+			deleted, err := tx.ExecContext(ctx, `DELETE FROM nyabot_memories WHERE session_id=? AND id=?`, index.Group, item.replaces)
+			if err != nil {
+				return err
+			}
+			n, err := deleted.RowsAffected()
+			if err != nil {
+				return err
+			}
+			replaced[item.replaces] = n > 0
+		}
 		created := time.Now()
 		for i, item := range items {
-			stamp := storage.Stamp(created.Add(time.Duration(i) * time.Microsecond))
-			if item.replaces != "" {
-				deleted, err := tx.ExecContext(ctx, `DELETE FROM nyabot_memories WHERE session_id=? AND id=?`, index.Group, item.replaces)
-				if err != nil {
-					return err
-				}
-				n, err := deleted.RowsAffected()
-				if err != nil {
-					return err
-				}
-				// 同一引用已被更正或清理，迟到的结果不能再写成新事实。
-				if n == 0 {
-					continue
-				}
+			// 同一引用已被更正或清理，迟到的结果不能再写成新事实。
+			if item.replaces != "" && !replaced[item.replaces] {
+				continue
 			}
+			stamp := storage.Stamp(created.Add(time.Duration(i) * time.Microsecond))
 			day := created
 			if item.category == "episode" {
 				day = batch[len(batch)-1].Time

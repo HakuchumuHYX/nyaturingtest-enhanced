@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -326,8 +327,8 @@ func (t *Timeline) callsFor(preset string) *callsState {
 }
 
 // NoteCalls 登记角色离开时收到的呼叫，并按 10 分钟间隔在后台尝试叫醒。
-func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []string) {
-	c := t.callsFor(state.Preset)
+func (t *Timeline) NoteCalls(preset string, role config.Preset, lines []string) {
+	c := t.callsFor(preset)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	c.lines = append(c.lines, lines...)
@@ -352,7 +353,7 @@ func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []st
 				case <-time.After(wait):
 				}
 			}
-			if err := t.Decide(t.Context, state, role, true); err != nil {
+			if err := t.Decide(t.Context, preset, role, true); err != nil && !errors.Is(err, context.Canceled) {
 				t.Client.Store.Warningf("时间线决策失败: %v", err)
 			}
 			if t.Context.Err() != nil {
@@ -363,45 +364,54 @@ func (t *Timeline) NoteCalls(state storage.State, role config.Preset, lines []st
 }
 
 // Decide 在时段到期（called 为假）或有人呼叫（called 为真）时向模型请求下一段状态并保存。
-func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.Preset, called bool) error {
-	c := t.callsFor(state.Preset)
+func (t *Timeline) Decide(ctx context.Context, preset string, role config.Preset, called bool) error {
+	c := t.callsFor(preset)
 	c.decision.Lock()
 	defer c.decision.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var calls []string
-	if called {
-		t.mu.Lock()
-		calls = append(calls, c.lines...)
-		c.asked = len(c.lines)
-		c.last = time.Now()
-		t.mu.Unlock()
-		if len(calls) == 0 {
-			return nil
-		}
-	}
-	status, err := Load(t.DB, state.Preset)
+	status, err := Load(t.DB, preset)
 	if err != nil {
 		return err
 	}
+	var calls []string
 	source, template := "due", prompts.Status
 	if called {
 		if status.Current().Get("mode").Str != "away" {
+			t.mu.Lock()
+			c.lines = nil
+			c.asked = 0
+			t.mu.Unlock()
+			return nil
+		}
+		t.mu.Lock()
+		calls = append(calls, c.lines...)
+		c.asked = len(c.lines)
+		if len(calls) > 0 {
+			c.last = time.Now()
+		}
+		t.mu.Unlock()
+		if len(calls) == 0 {
 			return nil
 		}
 		source, template = "called", prompts.StatusCalled
 	} else if status.Until.After(time.Now()) {
 		return nil
 	}
+	var life string
+	err = t.DB.QueryRowContext(ctx, `SELECT text FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&life)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
 	_, diary := status.Lines()
-	activity, err := t.activity(ctx, state.Preset, role.Name, time.Now())
+	activity, err := t.activity(ctx, preset, role.Name, time.Now())
 	if err != nil {
 		return err
 	}
 	args := map[string]string{
 		"name": role.Name, "profile": bullets(role.Profile), "bottom_lines": bullets(role.BottomLines),
-		"life": cmp.Or(state.Life, role.Seed), "time_info": prompts.TimeInfo(time.Now()),
+		"life": cmp.Or(life, role.Seed), "time_info": prompts.TimeInfo(time.Now()),
 		"diary": cmp.Or(strings.Join(diary[max(0, len(diary)-3):], "\n"), "(无)"), "plan": cmp.Or(status.Plan, "(无)"),
 		"timeline": status.timelineLines(), "nights": status.nightLines(), "chat_activity": activity,
 		"feed": cmp.Or(strings.Join(status.RecentFeed(), "\n"), "(无)"), "calls": strings.Join(calls, "\n"), "weather": "(不知道)",
@@ -418,14 +428,17 @@ func (t *Timeline) Decide(ctx context.Context, state storage.State, role config.
 	}
 	args["weather"] = cmp.Or(external.Weather(ctx, t.Client.Store, t.HTTP, status.Current()), "(不知道)")
 	args["status_background"] = prompts.Render(prompts.StatusBackground, args)
-	result, err := t.Client.Generate(ctx, "status:"+state.Preset, prompts.JsonSystemPrompt, prompts.Render(template, args))
+	result, err := t.Client.Generate(ctx, "status:"+preset, prompts.JsonSystemPrompt, prompts.Render(template, args))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		t.Client.Store.Warningf("时间线决策失败: %v", err)
 	}
 	if source == "called" && (!result.Get("pick_up").Bool() || result.Get("mode").Str == "away") {
 		return nil
 	}
-	return t.Apply(ctx, state.Preset, status, result, source)
+	return t.Apply(ctx, preset, status, result, source)
 }
 
 // Apply 校验并追加一段新状态，更新睡眠记录；若共享状态在模型请求期间已变化则放弃写入，离开状态切换时唤醒群会话。

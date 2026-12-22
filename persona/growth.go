@@ -62,6 +62,9 @@ func prepareMessages(batch []dayMessage, bot string) {
 	names := map[string]map[string]int{}
 	anonymous := map[string]int{}
 	for _, m := range batch {
+		if m.user == "" || m.user == messages.GroupBot || m.name == bot {
+			continue
+		}
 		if names[m.name] == nil {
 			names[m.name] = map[string]int{}
 		}
@@ -92,10 +95,12 @@ func prepareMessages(batch []dayMessage, bot string) {
 					anonymous[m.user] = i + 1
 				}
 				name = fmt.Sprintf("群友·%d", anonymous[m.user])
-			}
-			m.author = escapeMaterial.Replace(name)
-			if ids := names[m.name]; len(ids) > 1 {
-				m.author += fmt.Sprintf("·%d", ids[m.user])
+				m.author = escapeMaterial.Replace(name)
+			} else {
+				m.author = escapeMaterial.Replace(name)
+				if ids := names[m.name]; len(ids) > 1 && ids[m.user] > 0 {
+					m.author += fmt.Sprintf("·%d", ids[m.user])
+				}
 			}
 		}
 		if quote, ok := strings.CutPrefix(m.content, "[回复 "); ok {
@@ -215,6 +220,13 @@ func splitMessage(m dayMessage, number, limit int) ([]string, error) {
 			}
 			if idx := strings.LastIndex(text[:n], "↵"); idx >= 0 {
 				n = idx + len("↵")
+			}
+			slashes := 0
+			for slashes < n && text[n-1-slashes] == '\\' {
+				slashes++
+			}
+			if slashes%2 == 1 {
+				n--
 			}
 		}
 		if n <= 0 {

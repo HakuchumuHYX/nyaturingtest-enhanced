@@ -72,8 +72,11 @@ func (p *Plugin) maintain() {
 	var filled, pending int
 	record(index.Fill(p.ctx, &filled))
 	record(p.DB.QueryRowContext(p.ctx, `SELECT count(*) FROM nyabot_memories WHERE embedding IS NULL`).Scan(&pending))
-	for _, s := range sessions {
-		record(s.Refresh())
+	p.mu.RLock()
+	current := maps.Clone(p.sessions)
+	p.mu.RUnlock()
+	for _, id := range slices.Sorted(maps.Keys(current)) {
+		record(current[id].Refresh())
 	}
 	status := "ok"
 	if len(failures) > 0 || pending > 0 {
