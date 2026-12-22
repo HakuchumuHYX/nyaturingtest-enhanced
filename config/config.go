@@ -79,6 +79,7 @@ func Load() (*Settings, error) {
 	s.Chat = Endpoint{MaxTokens: 4096, Timeout: 180, Reasoning: "low"}
 	s.Feedback = Endpoint{MaxTokens: 2048, Timeout: 60}
 	s.Background = s.Feedback
+	s.Background.Timeout = 240
 	s.Background.ContextTokens = 1_000_000
 	s.Embedding = Endpoint{Model: "Qwen/Qwen3-Embedding-0.6B", URL: "https://api.siliconflow.cn/v1", Timeout: 30}
 	s.Rerank.Endpoint = Endpoint{Model: "Qwen/Qwen3-Reranker-4B", URL: "https://api.siliconflow.cn/v1/rerank", Timeout: 30}
