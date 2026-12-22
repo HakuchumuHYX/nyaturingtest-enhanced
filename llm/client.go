@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/RealAlexandreAI/json-repair"
 	"github.com/openai/openai-go/v3"
@@ -69,9 +70,47 @@ func New(db *sql.DB, httpClient *http.Client, name string, e config.Endpoint) *C
 
 var thinkBlock = regexp.MustCompile(`(?s)<think>.*?</think>`)
 var codeBlock = regexp.MustCompile("(?s)```(?:json)?\\s*(.*?)\\s*```")
+var strictFence = regexp.MustCompile("(?si)^```(?:json)?\\s*(.*)\\s*```$")
 
 // Python 修复库保留未加引号的 None 文本，Go 库会将其转成 null。跳过字符串内的同名词。
 var repairTokens = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?i:\bnone\b)`)
+
+func decodeObject(text string) (gjson.Result, error) {
+	// json.loads 对重名字段取最后一项，gjson.Get 默认取第一项。
+	var object map[string]any
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	if err := decoder.Decode(&object); err != nil {
+		return gjson.Result{}, err
+	}
+	if object == nil {
+		return gjson.Result{}, errors.New("未找到 JSON 对象")
+	}
+	normalized, err := json.Marshal(object)
+	if err != nil {
+		return gjson.Result{}, err
+	}
+	return gjson.ParseBytes(normalized), nil
+}
+
+func parseStrict(text string) (gjson.Result, error) {
+	text = strings.TrimSpace(thinkBlock.ReplaceAllString(text, ""))
+	if match := strictFence.FindStringSubmatch(text); match != nil {
+		text = strings.TrimSpace(match[1])
+	}
+	if !gjson.Valid(text) || !gjson.Parse(text).IsObject() {
+		return gjson.Result{}, errors.New("群层输出不是完整 JSON 对象")
+	}
+	return decodeObject(text)
+}
+
+func contentPreview(text string, limit int) string {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) <= limit {
+		return string(runes)
+	}
+	return string(runes[:limit]) + "..."
+}
 
 func parse(text string) (gjson.Result, error) {
 	text = thinkBlock.ReplaceAllString(text, "")
@@ -96,21 +135,7 @@ func parse(text string) (gjson.Result, error) {
 		}
 		text = repaired
 	}
-	// json.loads 对重名字段取最后一项，gjson.Get 默认取第一项。
-	var object map[string]any
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	if err := decoder.Decode(&object); err != nil {
-		return gjson.Result{}, err
-	}
-	if object == nil {
-		return gjson.Result{}, errors.New("未找到 JSON 对象")
-	}
-	normalized, err := json.Marshal(object)
-	if err != nil {
-		return gjson.Result{}, err
-	}
-	return gjson.ParseBytes(normalized), nil
+	return decodeObject(text)
 }
 
 // Score 把模型输出的布尔值或数字解析为 0～1 分数，无效值返回 fallback。
@@ -240,21 +265,25 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 				if choice.FinishReason != "" && choice.FinishReason != "stop" {
 					return result, c.failure("invalid_response", fmt.Errorf("群层请求未正常结束: %s", choice.FinishReason))
 				}
-				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
-				if !gjson.Valid(choice.Message.Content) || !gjson.Parse(choice.Message.Content).IsObject() {
-					return result, &webconsole.CallError{Kind: "invalid_json", Err: errors.New("群层输出不是完整 JSON 对象")}
-				}
-				return gjson.Parse(choice.Message.Content), nil
 			}
-			if strings.TrimSpace(choice.Message.Content) != "" {
+			if strings.TrimSpace(choice.Message.Content) == "" {
+				err = c.failure("empty_content", errors.New("模型返回空内容"))
+				delay = 200 * time.Millisecond
+			} else if daily {
+				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
+				parsed, parseErr := parseStrict(choice.Message.Content)
+				if parseErr != nil {
+					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(choice.Message.Content)).Str("preview", contentPreview(choice.Message.Content, 200)).Err(parseErr).Msg("daily_invalid_json")
+					return result, c.failure("invalid_json", parseErr)
+				}
+				return parsed, nil
+			} else {
 				parsed, parseErr := parse(choice.Message.Content)
 				if parseErr != nil {
-					return result, &webconsole.CallError{Kind: "invalid_json", Err: parseErr}
+					return result, c.failure("invalid_json", parseErr)
 				}
 				return parsed, nil
 			}
-			err = c.failure("empty_content", errors.New("模型返回空内容"))
-			delay = 200 * time.Millisecond
 		}
 		if attempt < 3 {
 			c.Store.Warningf("%s 第 %d 次请求失败: %v", c.name, attempt, err)

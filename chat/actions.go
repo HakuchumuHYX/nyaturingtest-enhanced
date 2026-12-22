@@ -220,6 +220,9 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 	s.faces.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if self != 0 && s.self == 0 {
+		s.self = self
+	}
 	recent := s.history[max(0, len(s.history)-20):]
 	for _, target := range recent {
 		if target.ID != m.ReactionID {
@@ -233,7 +236,8 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 		if m.Name != s.Role.Name {
 			for i, prev := range recent {
 				if prev.ReactionID == m.ReactionID && prev.Name != s.Role.Name && prev.ReactionEmoji == emoji {
-					m.ID, m.Time = prev.ID, prev.Time
+					// 复用原记录 ID 原地更新库内行，保留最新时间挪到窗口末尾以重新进入未读。
+					m.ID = prev.ID
 					m.Reactors = slices.Clone(prev.Reactors)
 					m.Mentions = map[string]string{prev.User: prev.Name}
 					for user, n := range prev.Mentions {

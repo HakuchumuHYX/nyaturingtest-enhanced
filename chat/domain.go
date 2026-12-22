@@ -77,6 +77,11 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 		state.Summary = string(text[:min(len(text), 1200)])
 	}
 	until := unread[len(unread)-1].Time
+	for _, m := range unread {
+		if m.Time.After(until) {
+			until = m.Time
+		}
+	}
 	if until.After(state.Read) {
 		state.Read = until
 	}

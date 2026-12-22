@@ -58,10 +58,16 @@ func (s *Session) InvalidateGroupInfo() {
 func (s *Session) refreshGroupInfo() string {
 	s.mu.Lock()
 	self, info := s.self, s.groupInfo
-	if self == 0 || time.Since(s.groupInfoAt) < time.Hour {
+	if time.Since(s.groupInfoAt) < time.Hour {
 		s.mu.Unlock()
 		return info
 	}
+	s.mu.Unlock()
+	self = s.botSelf(self)
+	if self == 0 {
+		return info
+	}
+	s.mu.Lock()
 	s.groupInfoAt = time.Now()
 	s.mu.Unlock()
 	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": s.ID, "no_cache": true})

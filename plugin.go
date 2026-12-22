@@ -69,6 +69,7 @@ func Start(parent context.Context) (*Plugin, error) {
 	store := webconsole.Open(cfg.ConsoleDB)
 	rt := &chat.Runtime{
 		Action:     action,
+		Online:     onlineBot,
 		Store:      store,
 		DB:         db,
 		Settings:   cfg,
@@ -136,8 +137,35 @@ func Start(parent context.Context) (*Plugin, error) {
 	return p, nil
 }
 
+func getBot(self int64) *zero.Ctx {
+	if self != 0 {
+		return zero.GetBot(self)
+	}
+	var bot *zero.Ctx
+	zero.RangeBot(func(id int64, ctx *zero.Ctx) bool {
+		if id != 0 && ctx != nil {
+			bot = ctx
+			return false
+		}
+		return true
+	})
+	return bot
+}
+
+func onlineBot() int64 {
+	var self int64
+	zero.RangeBot(func(id int64, ctx *zero.Ctx) bool {
+		if id != 0 && ctx != nil {
+			self = id
+			return false
+		}
+		return true
+	})
+	return self
+}
+
 func action(ctx context.Context, self int64, name string, params map[string]any) (gjson.Result, error) {
-	bot := zero.GetBot(self)
+	bot := getBot(self)
 	if bot == nil {
 		return gjson.Result{}, fmt.Errorf("OneBot 已离线")
 	}
@@ -232,7 +260,7 @@ func (p *Plugin) Close() {
 }
 
 func send(ctx context.Context, self int64, group, content, target string, media images.Media) (string, error) {
-	bot := zero.GetBot(self)
+	bot := getBot(self)
 	if bot == nil {
 		return "", fmt.Errorf("OneBot 已离线")
 	}

@@ -29,6 +29,7 @@ type Runtime struct {
 	limitsMu                   sync.Mutex
 	limits                     map[string]*groupLimits
 	Action                     func(context.Context, int64, string, map[string]any) (gjson.Result, error)
+	Online                     func() int64
 	faces                      sync.Mutex
 	faceNames, faceIDs         map[string]string
 	reactionPrompt             string
@@ -225,16 +226,25 @@ func (s *Session) Refresh() error {
 func (s *Session) SetMute(subtype string, everyone bool, seconds int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch subtype {
-	case "unban":
-		s.mutedUntil = time.Time{}
-	case "ban":
+	if subtype == "ban" {
 		if everyone {
 			s.mutedUntil = time.Date(9999, 12, 31, 23, 59, 59, 0, time.Local)
 		} else {
 			s.mutedUntil = time.Now().Add(time.Duration(seconds) * time.Second)
 		}
+		return
 	}
+	s.mutedUntil = time.Time{}
+}
+
+func (s *Session) botSelf(self int64) int64 {
+	if self != 0 {
+		return self
+	}
+	if s.Online == nil {
+		return 0
+	}
+	return s.Online()
 }
 
 // Wake 非阻塞地提醒 worker 尽快查看新消息。
@@ -440,9 +450,20 @@ func (s *Session) worker() {
 			s.mu.Unlock()
 			continue
 		}
+		self := s.self
+		s.mu.Unlock()
+		self = s.botSelf(self)
+		if self == 0 {
+			revisit = nil
+			continue
+		}
+		s.mu.Lock()
+		if s.ctx.Err() != nil {
+			s.mu.Unlock()
+			continue
+		}
 		s.recalled = make(map[string]string)
 		history := slices.Clone(s.history)
-		self := s.self
 		s.mu.Unlock()
 		wait := s.process(history, batch, self)
 		revisit = nil

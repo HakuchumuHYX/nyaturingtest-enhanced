@@ -36,6 +36,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 	history, self, state := slices.Clone(s.history), s.self, s.state
 	quiet := s.quietForInitiative(now)
 	s.mu.Unlock()
+	self = s.botSelf(self)
 	if self == 0 || !quiet {
 		return nil
 	}

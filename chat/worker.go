@@ -120,7 +120,7 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 	return feedback, threads, refs, err
 }
 
-// 同一轮固定消息顺序，只刷新异步修改过的内容，不把新收到的消息带入本轮。
+// 同一轮固定消息顺序与时间边界，只刷新异步修改过的内容，不把新收到的消息或延后时间戳带入本轮。
 func (s *Session) refreshMessages(previous, unread []messages.Message, focus int) []llm.Image {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,7 +133,9 @@ func (s *Session) refreshMessages(previous, unread []messages.Message, focus int
 			if content, ok := s.recalled[m.ID]; ok {
 				batch[i].Recall(content)
 			} else if latest := current[m.ID]; m.ID != "" && latest != nil {
+				originalTime := batch[i].Time
 				batch[i] = *latest
+				batch[i].Time = originalTime
 			}
 		}
 	}

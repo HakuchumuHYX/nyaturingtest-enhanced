@@ -275,6 +275,26 @@ func chunkMessages(lines []materialLine, batch []dayMessage, limit int) ([]strin
 	return chunks, nil
 }
 
+func (t *Timeline) dailyJSON(ctx context.Context, session, prompt string, validate func(gjson.Result) error) (gjson.Result, error) {
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		var result gjson.Result
+		result, err = t.Client.Daily(ctx, session, prompts.JsonSystemPrompt, prompt)
+		if err != nil {
+			kind := webconsole.ErrorKind(err)
+			if ctx.Err() != nil || (kind != "invalid_json" && kind != "length" && kind != "empty_content") {
+				return gjson.Result{}, err
+			}
+		} else if err = validate(result); err == nil {
+			return result, nil
+		}
+		if attempt == 0 {
+			t.Client.Store.Warningf("群层结果无效，重试一次: %v", err)
+		}
+	}
+	return gjson.Result{}, err
+}
+
 func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, batch []dayMessage, finalLimit int) (string, error) {
 	fields := map[string]string{"day": day}
 	extract := prompts.Render(prompts.DailyExtract, fields)
@@ -291,15 +311,16 @@ func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, bat
 	for round := 1; ; round++ {
 		var notes []string
 		for i, chunk := range chunks {
-			result, err := t.Client.Daily(l.Context, l.ID, prompts.JsonSystemPrompt, fixed+chunk)
+			result, err := t.dailyJSON(l.Context, l.ID, fixed+chunk, func(res gjson.Result) error {
+				if strings.TrimSpace(res.Get("notes").Str) == "" {
+					return fmt.Errorf("缺少证据")
+				}
+				return nil
+			})
 			if err != nil {
 				return "", fmt.Errorf("提取第 %d 轮第 %d 块: %w", round, i+1, err)
 			}
-			note := strings.TrimSpace(result.Get("notes").Str)
-			if note == "" {
-				return "", fmt.Errorf("第 %d 轮第 %d 块缺少证据", round, i+1)
-			}
-			notes = append(notes, note)
+			notes = append(notes, strings.TrimSpace(result.Get("notes").Str))
 		}
 		material := strings.Join(notes, "\n")
 		if len(material) <= finalLimit {
@@ -406,28 +427,27 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 	}
 	fields["material"] = material
 	prompt := prompts.Render(prompts.PersonaGroup, fields)
-	result, err := t.Client.Daily(l.Context, l.ID, prompts.JsonSystemPrompt, prompt)
-	if err != nil {
-		return fmt.Errorf("群层定稿: %w", err)
-	}
-	for _, key := range []string{"group_self", "observation", "changes"} {
-		if strings.TrimSpace(result.Get(key).Str) == "" {
-			return fmt.Errorf("群层定稿字段 %s 无效", key)
-		}
-	}
-	for _, key := range []string{"life_facts", "wishes"} {
-		list := result.Get(key)
-		if !list.IsArray() {
-			return fmt.Errorf("群层定稿字段 %s 无效", key)
-		}
-		for _, item := range list.Array() {
-			if item.Type != gjson.String {
-				return fmt.Errorf("群层定稿 %s 含非文本内容", key)
+	result, err := t.dailyJSON(l.Context, l.ID, prompt, func(res gjson.Result) error {
+		for _, key := range []string{"group_self", "observation"} {
+			if strings.TrimSpace(res.Get(key).Str) == "" {
+				return fmt.Errorf("字段 %s 无效", key)
 			}
 		}
-	}
-	if utf8.RuneCountInString(result.Get("group_self").Str) > 600 || utf8.RuneCountInString(result.Get("observation").Str) > 100 {
-		return fmt.Errorf("群层定稿超过档案或观察长度上限")
+		for _, key := range []string{"life_facts", "wishes"} {
+			list := res.Get(key)
+			if !list.IsArray() {
+				return fmt.Errorf("字段 %s 无效", key)
+			}
+			for _, item := range list.Array() {
+				if item.Type != gjson.String {
+					return fmt.Errorf("%s 含非文本内容", key)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("群层定稿: %w", err)
 	}
 	l.result = result
 	l.text = strings.TrimSpace(result.Get("group_self").Str)
@@ -792,8 +812,9 @@ func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, 
 					return fmt.Errorf("群层水位已变化，放弃过期结果")
 				}
 				if l.result.Exists() {
+					changes := cmp.Or(strings.TrimSpace(l.result.Get("changes").Str), "无")
 					_, err = tx.Exec(`INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('group',?,?,?,?)`,
-						l.ID+":"+preset, date, l.text, strings.TrimSpace(l.result.Get("changes").Str))
+						l.ID+":"+preset, date, l.text, changes)
 					if err != nil {
 						return err
 					}
