@@ -202,6 +202,9 @@ func (s *Session) ReadMessage(self int64, event gjson.Result) messages.Message {
 func (s *Session) RecordAction(m messages.Message) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return nil
+	}
 	if err := s.remember(m); err != nil {
 		return err
 	}
@@ -220,6 +223,9 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 	s.faces.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return nil
+	}
 	if self != 0 && s.self == 0 {
 		s.self = self
 	}

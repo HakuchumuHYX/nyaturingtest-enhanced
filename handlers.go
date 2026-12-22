@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -132,10 +133,11 @@ func (p *Plugin) deleteStickers(self int64, group, id string) string {
 
 func (p *Plugin) deletePhoto(group, id string) string {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
+	s := p.sessions[group]
+	p.mu.RUnlock()
 	var content string
 	var found bool
-	if s := p.sessions[group]; s != nil {
+	if s != nil {
 		content, found = s.RecentContent(id)
 	}
 	if !found {
@@ -253,9 +255,10 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		}
 	}
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	s := p.sessions[group]
-	if s == nil || p.ctx.Err() != nil {
+	stopped := p.ctx.Err() != nil
+	p.mu.RUnlock()
+	if s == nil || stopped {
 		return
 	}
 	raw := e.RawEvent
@@ -366,10 +369,16 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		if e.MessageType != "group" {
 			return
 		}
+		if e.PostType == "message_sent" && s.HasSent(raw.Get("message_id").String()) {
+			return
+		}
+		if s.Context().Err() != nil {
+			return
+		}
 		m = s.ReadMessage(e.SelfID, raw)
 	}
 	if m.Content != "" {
-		if err := s.Enqueue(m, e.SelfID); err != nil {
+		if err := s.Enqueue(m, e.SelfID); err != nil && !errors.Is(err, context.Canceled) {
 			p.Store.Warningf("%v", err)
 		}
 	}
@@ -671,8 +680,6 @@ func presetList(presets map[string]config.Preset) string {
 }
 
 func (p *Plugin) command(group, cmd, rest string) (string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.ctx.Err() != nil {
 		return "", p.ctx.Err()
 	}
@@ -683,10 +690,12 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		if group != "0" {
 			return "", nil
 		}
-		var groups []string
+		p.mu.RLock()
+		groups := make([]string, 0, len(p.sessions))
 		for id := range p.sessions {
 			groups = append(groups, id)
 		}
+		p.mu.RUnlock()
 		if len(groups) == 0 {
 			return "没有启用的群组", nil
 		}
@@ -705,6 +714,13 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 			return "指令格式错误。请使用: autochat enable [预设] 或 autochat disable", nil
 		}
 	case "presets":
+		p.mu.RLock()
+		enabled := p.sessions[group] != nil
+		p.mu.RUnlock()
+		if !enabled {
+			return disabledGroup, nil
+		}
+		return presetList(config.Presets()) + "使用方法: set_presets <预设名称>\n", nil
 	case "set_preset":
 		if rest == "" {
 			return "请提供<预设文件名>", nil
@@ -716,7 +732,14 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 	default:
 		return "", nil
 	}
+	p.adminMu.Lock()
+	defer p.adminMu.Unlock()
+	if p.ctx.Err() != nil {
+		return "", p.ctx.Err()
+	}
+	p.mu.RLock()
 	s := p.sessions[group]
+	p.mu.RUnlock()
 	if cmd != "enable" && s == nil {
 		if cmd == "disable" {
 			return "本群 Autochat 未启用", nil
@@ -728,8 +751,10 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		if _, err := p.DB.Exec(`DELETE FROM nyabot_enabled_groups WHERE group_id=?`, group); err != nil {
 			return "", err
 		}
-		s.Stop()
+		p.mu.Lock()
 		delete(p.sessions, group)
+		p.mu.Unlock()
+		s.Stop()
 		return "Autochat 已在本群禁用", nil
 	case "reset":
 		if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
@@ -737,8 +762,15 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 			p.Store.Diagnostic("ERROR", err.Error())
 			return "备份失败，已中止重置；会话、记忆和画像均未清除。", nil
 		}
+		if p.ctx.Err() != nil {
+			return "", p.ctx.Err()
+		}
 		next, err := p.Reconfigure(p.ctx, group, "", s, true)
-		p.sessions[group] = next
+		if next != nil {
+			p.mu.Lock()
+			p.sessions[group] = next
+			p.mu.Unlock()
+		}
 		return "已重置会话", err
 	}
 	if cmd == "enable" && s != nil {
@@ -755,9 +787,6 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 			return "", err
 		}
 	}
-	if cmd == "presets" {
-		return presetList(presets) + "使用方法: set_presets <预设名称>\n", nil
-	}
 	if rest == "" {
 		return "第一次启用要先选人设。\n" + presetList(presets) + "用法: autochat enable <预设>", nil
 	}
@@ -773,7 +802,9 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 	}
 	next, err := p.Reconfigure(p.ctx, group, rest, s, false)
 	if next != nil {
+		p.mu.Lock()
 		p.sessions[group] = next
+		p.mu.Unlock()
 	}
 	if err != nil {
 		return "", err

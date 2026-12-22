@@ -38,6 +38,7 @@ type Plugin struct {
 	client   *http.Client
 	jobs     *cron.Cron
 	mu       sync.RWMutex
+	adminMu  sync.Mutex
 	sessions map[string]*chat.Session
 	api      *http.Server
 	started  time.Time

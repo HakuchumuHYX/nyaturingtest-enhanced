@@ -322,12 +322,25 @@ func (s *Session) RecentContent(id string) (string, bool) {
 	return "", false
 }
 
+// HasSent 等待在途发送写入历史后，检查指定消息 ID 是否已存在于当前会话。
+func (s *Session) HasSent(id string) bool {
+	s.sending.Lock()
+	defer s.sending.Unlock()
+	if id == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, items := range s.messageBatches() {
+		if slices.ContainsFunc(items, func(prev messages.Message) bool { return prev.ID == id }) {
+			return true
+		}
+	}
+	return false
+}
+
 // Enqueue 将群消息放入待处理队列，按需启动转发展开和图片描述任务；队列满时丢弃最旧一条。
 func (s *Session) Enqueue(m messages.Message, self int64) error {
-	if m.User == messages.GroupBot {
-		s.sending.Lock()
-		defer s.sending.Unlock()
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
@@ -368,6 +381,9 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 func (s *Session) Recall(id, content string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return nil
+	}
 	delete(s.originals, id)
 	// 本轮还可能含有已移出 200 条窗口的补看消息。
 	if s.recalled != nil {
