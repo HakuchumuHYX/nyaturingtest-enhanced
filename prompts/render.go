@@ -122,9 +122,9 @@ func TimeInfo(t time.Time) string {
 	return fmt.Sprintf("%s 周%c [%s] [%s]", t.Format("2006年01月02日 15:04"), []rune("日一二三四五六")[t.Weekday()], period, day)
 }
 
-// NextDays 返回从明天起六天的日期、星期及休息/调休标注。
+// NextDays 返回从明天起六天的日期、星期及休息/调休标注，并在未来 7～30 天有新节假日时补充最近一个。
 func NextDays(day time.Time) string {
-	var days []string
+	var days, seen []string
 	for i := 1; i <= 6; i++ {
 		d := day.AddDate(0, 0, i)
 		rest, description := RestDay(d)
@@ -133,11 +133,37 @@ func NextDays(day time.Time) string {
 		case description == "周末休息":
 			label = "（休息日）"
 		case rest:
-			label = "（" + strings.TrimSuffix(strings.TrimPrefix(description, "节假日("), ")") + "）"
+			name := strings.TrimSuffix(strings.TrimPrefix(description, "节假日("), ")")
+			label = "（" + name + "）"
+			seen = append(seen, name)
 		case description != "工作日":
 			label = "（" + description + "）"
 		}
 		days = append(days, fmt.Sprintf("%s 周%c%s", d.Format("01-02"), []rune("日一二三四五六")[d.Weekday()], label))
 	}
-	return strings.Join(days, "、")
+	result := strings.Join(days, "、")
+	for i := 7; i <= 30; i++ {
+		d := day.AddDate(0, 0, i)
+		h := HolidayUtil.GetHoliday(d.Format(time.DateOnly))
+		if h == nil || h.IsWork() {
+			continue
+		}
+		name := h.GetName()
+		if slices.Contains(seen, name) {
+			continue
+		}
+		span := 1
+		for j := i + 1; j <= i+14; j++ {
+			nh := HolidayUtil.GetHoliday(day.AddDate(0, 0, j).Format(time.DateOnly))
+			if nh == nil || nh.IsWork() || nh.GetName() != name {
+				break
+			}
+			span++
+		}
+		if span > 1 {
+			return result + fmt.Sprintf("\n更往后：%s 起%s放假%d天（%d天后）", d.Format("01-02"), name, span, i)
+		}
+		return result + fmt.Sprintf("\n更往后：%s %s放假（%d天后）", d.Format("01-02"), name, i)
+	}
+	return result
 }
