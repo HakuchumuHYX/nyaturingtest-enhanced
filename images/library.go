@@ -100,6 +100,68 @@ func (l *Library) DeletePhoto(group, content string) (bool, error) {
 	return true, l.cleanup(digest, "jpg", false)
 }
 
+const embedBatchSize = 32
+
+// BackfillStickers 在启动后分批补算缺失或旧模型的表情包向量；失败记警告后停止，下次启动再试。
+func (l *Library) BackfillStickers(ctx context.Context) {
+	model := l.Settings.Embedding.Model
+	var total, filled int
+	if err := l.DB.QueryRowContext(ctx, `SELECT count(*) FROM nyabot_stickers WHERE blocked=0 AND (embedding IS NULL OR embedding_model<>?)`, model).Scan(&total); err != nil {
+		log.Warn().Err(err).Msg("查询待补算表情包失败")
+		return
+	}
+	if total == 0 {
+		return
+	}
+	for ctx.Err() == nil {
+		rows, err := l.DB.QueryContext(ctx, `SELECT digest,reaction FROM nyabot_stickers WHERE blocked=0 AND (embedding IS NULL OR embedding_model<>?) LIMIT ?`, model, embedBatchSize)
+		if err != nil {
+			log.Warn().Err(err).Msg("读取待补算表情包失败")
+			return
+		}
+		var digests, texts []string
+		for rows.Next() {
+			var digest, reaction string
+			if err := rows.Scan(&digest, &reaction); err != nil {
+				rows.Close()
+				log.Warn().Err(err).Msg("扫描待补算表情包失败")
+				return
+			}
+			digests = append(digests, digest)
+			texts = append(texts, reaction)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			log.Warn().Err(err).Msg("遍历待补算表情包失败")
+			return
+		}
+		if len(digests) == 0 {
+			break
+		}
+		vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, l.Settings.Embedding, texts, "")
+		if err != nil {
+			log.Warn().Err(err).Msg("表情包补算向量失败，下次启动再试")
+			return
+		}
+		err = storage.Write(l.DB, func(tx *sql.Tx) error {
+			for i, digest := range digests {
+				if _, err := tx.ExecContext(ctx, `UPDATE nyabot_stickers SET embedding=?,embedding_model=? WHERE digest=? AND blocked=0`,
+					memory.Blob(vectors[i]), model, digest); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Warn().Err(err).Msg("保存表情包补算向量失败")
+			return
+		}
+		filled += len(digests)
+	}
+	log.Info().Int("filled", filled).Int("total", total).Msg("表情包启动补算向量完成")
+}
+
 func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string) {
 	vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, l.Settings.Embedding, []string{text}, "")
 	if err != nil {
@@ -157,12 +219,13 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 				texts = append(texts, c.Text)
 			}
 		}
-		if len(stale) > 0 {
-			vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, model, texts, "")
+		for start := 0; start < len(stale); start += embedBatchSize {
+			end := min(start+embedBatchSize, len(stale))
+			vectors, err := memory.Embed(ctx, l.Model.Store, l.HTTP, model, texts[start:end], "")
 			if err != nil {
 				return nil, err
 			}
-			for i, idx := range stale {
+			for i, idx := range stale[start:end] {
 				c := &matches[idx]
 				c.Vector = memory.Blob(vectors[i])
 				c.Model = model.Model
@@ -184,22 +247,31 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 		log.Warn().Err(err).Msg("图片向量计算失败")
 		return matches, nil
 	}
-	matches = scored
-	for i, item := range matches {
-		matches[i].Score = -math.MaxFloat32
+	valid := make([]choice, 0, len(scored))
+	for _, item := range scored {
+		item.Score = -math.MaxFloat32
+		bad := false
 		for _, v := range vectors {
 			if len(item.Vector) != 4*len(v) {
-				return nil, fmt.Errorf("图片向量维度不符")
+				log.Warn().Str("digest", item.Digest).Int("bytes", len(item.Vector)).Int("want", 4*len(v)).Msg("跳过维度不符的图片向量")
+				bad = true
+				break
 			}
 			var score float32
 			for j, x := range v {
 				score += x * math.Float32frombits(binary.LittleEndian.Uint32(item.Vector[4*j:]))
 			}
-			matches[i].Score = max(matches[i].Score, score)
+			item.Score = max(item.Score, score)
+		}
+		if !bad {
+			valid = append(valid, item)
 		}
 	}
-	slices.SortStableFunc(matches, func(a, b choice) int { return cmp.Compare(b.Score, a.Score) })
-	return matches, nil
+	if len(valid) == 0 {
+		return matches, nil
+	}
+	slices.SortStableFunc(valid, func(a, b choice) int { return cmp.Compare(b.Score, a.Score) })
+	return valid, nil
 }
 
 // Sticker 按标签（可选结合向量相似度）挑选表情包，在靠前的候选里优先选最久未发送的。
@@ -268,7 +340,7 @@ func (l *Library) Prune(sticker bool) error {
 	defer l.mediaMu.Unlock()
 	if sticker {
 		query = `DELETE FROM nyabot_stickers WHERE blocked=0 AND source LIKE 'group:%' AND
-			((seen_count<=1 AND last_sent_at IS NULL AND created_at<=?) OR max(last_seen_at,coalesce(last_sent_at,''))<=?)
+			((seen_count<=1 AND last_sent_at IS NULL AND created_at<=?) OR max(coalesce(last_seen_at,''),coalesce(last_sent_at,''))<=?)
 			RETURNING digest,ext`
 		args = []any{storage.Stamp(now.AddDate(0, 0, -3)), storage.Stamp(now.AddDate(0, 0, -7))}
 	}

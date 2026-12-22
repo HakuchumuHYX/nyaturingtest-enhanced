@@ -134,6 +134,7 @@ func Start(parent context.Context) (*Plugin, error) {
 	}
 	p.jobs.Start()
 	p.handlers.Go(p.tick)
+	p.handlers.Go(func() { p.Images.BackfillStickers(p.ctx) })
 	log.Info().Msgf("nyaturingtest 已加载 %d 个启用群", len(p.sessions))
 	return p, nil
 }

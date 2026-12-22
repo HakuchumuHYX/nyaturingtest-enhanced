@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"database/sql"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +51,11 @@ type Library struct {
 var downloads = make(chan struct{}, 3)
 var captions = make(chan struct{}, 4)
 
-const maxBytes = 16 << 20
+const (
+	maxBytes      = 16 << 20
+	maxAnimFrames = 300
+	maxAnimPixels = 64 * 1024 * 1024
+)
 
 var fileID = regexp.MustCompile(`[?&]fileid=([A-Za-z0-9_-]+)`)
 var safeKey = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
@@ -199,13 +204,13 @@ func (l *Library) ReadPicture(ctx context.Context, url, unique string) (Picture,
 	return Picture{data, input, ext, fmt.Sprintf("%x", sha1.Sum(data))}, "", nil
 }
 
-func decode(data []byte) (image.Image, string, error) {
+func decode(data []byte, limitPixels bool) (image.Image, string, error) {
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, "", err
 	}
-	if cfg.Width*cfg.Height > 4096*4096 {
-		return nil, "", errors.New("图片像素超限")
+	if limitPixels && cfg.Width*cfg.Height > 4096*4096 {
+		return nil, "", fmt.Errorf("图片像素超限 (%dx%d)", cfg.Width, cfg.Height)
 	}
 	// apng 也注册了 PNG 文件头，首帧用标准库解码，避免普通图片解出所有帧。
 	if format == "apng" || format == "png" {
@@ -230,7 +235,7 @@ func jpegBytes(img image.Image, quality int) ([]byte, error) {
 // Chat 只看原图首帧。描述请求可能比看群等待时间更长，先把原图交给会话。
 // Prepare 校验图片像素，按最长边 1280 缩放并编码为 data URL，返回扩展名。
 func Prepare(data []byte) (llm.Image, string, error) {
-	img, ext, err := decode(data)
+	img, ext, err := decode(data, true)
 	if err != nil {
 		return llm.Image{}, "", err
 	}
@@ -249,6 +254,114 @@ func Prepare(data []byte) (llm.Image, string, error) {
 		return llm.Image{}, "", err
 	}
 	return llm.Image{URL: "data:image/" + mime + ";base64," + base64.StdEncoding.EncodeToString(payload)}, ext, nil
+}
+
+// animationFrames 在全帧解码前扫描容器头部统计帧数，不解码像素；无法识别时返回 ok=false。
+func animationFrames(data []byte, ext string) (int, bool) {
+	switch ext {
+	case "png":
+		if len(data) < 8 {
+			return 0, false
+		}
+		for pos := 8; pos+12 <= len(data); {
+			size := int64(binary.BigEndian.Uint32(data[pos : pos+4]))
+			if size > int64(len(data)-pos-12) {
+				return 0, false
+			}
+			kind := string(data[pos+4 : pos+8])
+			if kind == "acTL" {
+				if size < 8 {
+					return 0, false
+				}
+				n := binary.BigEndian.Uint32(data[pos+8 : pos+12])
+				if n > maxAnimFrames {
+					return maxAnimFrames + 1, true
+				}
+				return int(n), true
+			}
+			if kind == "IEND" {
+				return 1, true
+			}
+			pos += 12 + int(size)
+		}
+		return 1, true
+	case "webp":
+		if len(data) < 12 || string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+			return 0, false
+		}
+		frames := 0
+		for pos := 12; pos+8 <= len(data); {
+			size := int64(binary.LittleEndian.Uint32(data[pos+4 : pos+8]))
+			if size > int64(len(data)-pos-8) {
+				return 0, false
+			}
+			if string(data[pos:pos+4]) == "ANMF" {
+				frames++
+			}
+			pos += 8 + int(size) + int(size&1)
+		}
+		return frames, true
+	case "gif":
+		if len(data) < 13 || (string(data[:6]) != "GIF87a" && string(data[:6]) != "GIF89a") {
+			return 0, false
+		}
+		pos := 13
+		if packed := data[10]; packed&0x80 != 0 {
+			pos += 3 * (1 << ((packed & 0x07) + 1))
+		}
+		skipSubBlocks := func() bool {
+			for pos < len(data) {
+				n := int(data[pos])
+				pos++
+				if n == 0 {
+					return true
+				}
+				if pos+n > len(data) {
+					return false
+				}
+				pos += n
+			}
+			return false
+		}
+		frames := 0
+		for pos < len(data) {
+			b := data[pos]
+			pos++
+			switch b {
+			case 0x3B:
+				return frames, true
+			case 0x21:
+				if pos >= len(data) {
+					return 0, false
+				}
+				pos++
+				if !skipSubBlocks() {
+					return 0, false
+				}
+			case 0x2C:
+				if pos+9 > len(data) {
+					return 0, false
+				}
+				packed := data[pos+8]
+				pos += 9
+				if packed&0x80 != 0 {
+					pos += 3 * (1 << ((packed & 0x07) + 1))
+				}
+				if pos >= len(data) {
+					return 0, false
+				}
+				pos++
+				if !skipSubBlocks() {
+					return 0, false
+				}
+				frames++
+			default:
+				return 0, false
+			}
+		}
+		return frames, true
+	}
+	return 0, false
 }
 
 // 用 APNG 的帧描述统一处理局部更新、透明叠加和还原上一帧。
@@ -293,12 +406,26 @@ func animation(data []byte, ext string) ([]apng.Frame, error) {
 }
 
 func stickerGrid(data []byte, ext string) ([]byte, error) {
-	frames, err := animation(data, ext)
-	if err != nil || len(frames) < 2 {
-		return nil, err
+	if ext != "png" && ext != "gif" && ext != "webp" {
+		return nil, nil
 	}
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
+		return nil, err
+	}
+	frameCount, ok := animationFrames(data, ext)
+	if !ok {
+		return nil, fmt.Errorf("无法读取 %s 动图帧数", ext)
+	}
+	if frameCount < 2 {
+		return nil, nil
+	}
+	if frameCount > maxAnimFrames || int64(frameCount)*int64(cfg.Width)*int64(cfg.Height) > maxAnimPixels {
+		log.Warn().Str("ext", ext).Int("width", cfg.Width).Int("height", cfg.Height).Int("frames", frameCount).Msg("动图帧数或总像素超限，使用首帧")
+		return nil, nil
+	}
+	frames, err := animation(data, ext)
+	if err != nil || len(frames) < 2 {
 		return nil, err
 	}
 	canvas := imaging.New(cfg.Width, cfg.Height, color.Transparent)
@@ -373,10 +500,10 @@ func (l *Library) NoteSeen(digest string) error {
 	if cached == "" {
 		return nil
 	}
-	reaction, subject, _ := strings.Cut(cached, "；")
 	_, err = l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=?
-		WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0 AND reaction=? AND subject=? LIMIT 1)
-		AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, reaction, subject, digest)
+		WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0
+			AND CASE WHEN subject<>'' THEN reaction||'；'||subject ELSE reaction END=? LIMIT 1)
+		AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, cached, digest)
 	return err
 }
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"embed"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -22,6 +23,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"github.com/disintegration/imaging"
 	"github.com/rs/zerolog/log"
@@ -693,14 +696,42 @@ type sharedBrowser struct {
 var (
 	renderMu      sync.Mutex
 	renderBrowser *sharedBrowser
+	renderSlots   = make(chan struct{}, 2)
 )
+
+func (b *sharedBrowser) alive() bool {
+	if b.root.Err() != nil {
+		return false
+	}
+	c := chromedp.FromContext(b.root)
+	if c == nil || c.Browser == nil {
+		return false
+	}
+	select {
+	case <-c.Browser.LostConnection:
+		return false
+	default:
+		return true
+	}
+}
+
+func (b *sharedBrowser) invalidate() {
+	renderMu.Lock()
+	if renderBrowser == b {
+		renderBrowser = nil
+	}
+	renderMu.Unlock()
+}
 
 func acquireBrowser(ctx context.Context, browserPath string) (*sharedBrowser, error) {
 	renderMu.Lock()
 	defer renderMu.Unlock()
 	if renderBrowser != nil {
-		renderBrowser.users++
-		return renderBrowser, nil
+		if renderBrowser.alive() {
+			renderBrowser.users++
+			return renderBrowser, nil
+		}
+		renderBrowser = nil
 	}
 	opts := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
 	if browserPath != "" {
@@ -714,10 +745,26 @@ func acquireBrowser(ctx context.Context, browserPath string) (*sharedBrowser, er
 	}
 	allocator, stop := chromedp.NewExecAllocator(ctx, opts...)
 	root, closeRoot := chromedp.NewContext(allocator)
-	if _, err := chromedp.Run(root, chromedp.Title()); err != nil {
+	// 首次 chromedp.Run 绑定浏览器生命周期，不能直接给 root 设超时；用独立看门狗限制启动耗时。
+	watchdog := time.AfterFunc(15*time.Second, func() {
 		closeRoot()
 		stop()
-		return nil, err
+	})
+	_, err := chromedp.Run(root, chromedp.Title())
+	timedOut := !watchdog.Stop()
+	if err != nil || timedOut || root.Err() != nil {
+		closeRoot()
+		stop()
+		if err != nil {
+			if timedOut {
+				return nil, fmt.Errorf("启动 Chromium 超时: %w", err)
+			}
+			return nil, err
+		}
+		if timedOut {
+			return nil, errors.New("启动 Chromium 超时")
+		}
+		return nil, root.Err()
 	}
 	renderBrowser = &sharedBrowser{root: root, closeRoot: closeRoot, stop: stop, users: 1}
 	return renderBrowser, nil
@@ -727,7 +774,7 @@ func (b *sharedBrowser) release() {
 	renderMu.Lock()
 	b.users--
 	last := b.users == 0
-	if last {
+	if last && renderBrowser == b {
 		renderBrowser = nil
 	}
 	renderMu.Unlock()
@@ -738,12 +785,18 @@ func (b *sharedBrowser) release() {
 }
 
 // Render 用内嵌模板和字段生成 HTML，并截图为图片返回；同一时刻的并发渲染共用一个 Chromium。
-func Render(ctx context.Context, browserPath, page string, values map[string]string) ([]byte, error) {
-	source, err := pages.ReadFile(page + ".html")
+func Render(ctx context.Context, browserPath, name string, values map[string]string) ([]byte, error) {
+	source, err := pages.ReadFile(name + ".html")
 	if err != nil {
 		return nil, err
 	}
 	text := field.ReplaceAllStringFunc(string(source), func(key string) string { return values[key[2:len(key)-2]] })
+	select {
+	case renderSlots <- struct{}{}:
+		defer func() { <-renderSlots }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	browser, err := acquireBrowser(ctx, browserPath)
 	if err != nil {
 		return nil, err
@@ -753,21 +806,45 @@ func Render(ctx context.Context, browserPath, page string, values map[string]str
 	defer closeTab()
 	deadline, cancel := context.WithTimeout(tab, 30*time.Second)
 	defer cancel()
-	width := map[string]int64{"impression": 680, "status": 600, "persona": 600, "token_stats": 520, "notes": 520}[page]
+	width := map[string]int64{"impression": 680, "status": 600, "persona": 600, "token_stats": 520, "notes": 520}[name]
 	scale := 2.
-	if page == "impression" {
+	if name == "impression" {
 		scale = 3
+	}
+	check := func(err error) error {
+		if err != nil && !browser.alive() {
+			browser.invalidate()
+		}
+		return err
 	}
 	viewport := chromedp.EmulateViewport(width, 200, chromedp.EmulateScale(scale))
 	if _, err := chromedp.Run(deadline, viewport); err != nil {
-		return nil, err
+		return nil, check(err)
 	}
-	url := "data:text/html;charset=utf-8;base64," + base64.StdEncoding.EncodeToString([]byte(text))
-	if _, err := chromedp.Run(deadline, chromedp.Navigate(url)); err != nil {
-		return nil, err
+	if _, err := chromedp.Run(deadline, chromedp.Navigate("about:blank")); err != nil {
+		return nil, check(err)
 	}
-	if _, err := chromedp.Run(deadline, chromedp.Poll[bool](`document.fonts.status === 'loaded'`)); err != nil {
-		return nil, err
+	setContent := chromedp.Func(func(ctx context.Context, t *chromedp.Target) error {
+		tree, err := cdp.Call(ctx, t, page.GetFrameTree, cdp.Empty{})
+		if err != nil {
+			return err
+		}
+		_, err = cdp.Call(ctx, t, page.SetDocumentContent, page.SetDocumentContentParams{
+			FrameID: tree.FrameTree.Frame.ID,
+			HTML:    text,
+		})
+		return err
+	})
+	if _, err := chromedp.Run(deadline, setContent); err != nil {
+		return nil, check(err)
 	}
-	return chromedp.Run(deadline, chromedp.FullScreenshot(100))
+	ready := `document.readyState === 'complete' && document.fonts.status === 'loaded' && Array.from(document.images).every(i => i.complete)`
+	if _, err := chromedp.Run(deadline, chromedp.Poll[bool](ready)); err != nil {
+		return nil, check(err)
+	}
+	out, err := chromedp.Run(deadline, chromedp.FullScreenshot(100))
+	if err != nil {
+		return nil, check(err)
+	}
+	return out, nil
 }

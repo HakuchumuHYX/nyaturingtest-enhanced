@@ -350,14 +350,18 @@ func (s *Session) expand(self int64, m messages.Message) error {
 	faces := s.faceNames
 	s.faces.Unlock()
 	imageText := func(part gjson.Result) string {
+		fallback := "[图片]"
+		if part.Get("sub_type").Int() == 1 {
+			fallback = "[表情包]"
+		}
 		if len(pictures) >= 20 {
 			extra++
-			return "[图片]"
+			return fallback
 		}
 		pic, reason, err := s.Images.ReadPicture(s.ctx, part.Get("url").Str, part.Get("file_unique").String())
 		if err != nil {
 			s.Store.Warningf("转发图片处理失败: %v", err)
-			return cmp.Or(reason, "[图片]")
+			return cmp.Or(reason, fallback)
 		}
 		img := pic.Input
 		img.Label = fmt.Sprintf("图%d", len(pictures)+1)

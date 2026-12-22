@@ -184,6 +184,9 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 			if reason := gjson.GetBytes(raw, "error.message").Str; reason != "" {
 				return nil, fmt.Errorf("%w: %s", Blocked, prompts.Prefix(reason, 200))
 			}
+			if text := strings.TrimSpace(string(raw)); text != "" {
+				return nil, fmt.Errorf("%w: %s", Blocked, prompts.Prefix(text, 200))
+			}
 		}
 		return nil, Blocked
 	}
@@ -284,7 +287,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	if err != nil {
 		return Media{}, err
 	}
-	img, _, err := decode(data)
+	img, _, err := decode(data, false)
 	if err != nil {
 		return Media{}, err
 	}
