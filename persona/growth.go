@@ -739,7 +739,7 @@ func (t *Timeline) generateDayGrowth(ctx context.Context, preset string, role co
 		if i+1 < len(timeline) {
 			end = moment(timeline[i+1].Get("start").Str)
 		}
-		segments = append(segments, segmentLine(seg, end, prev))
+		segments = append(segments, segmentLine(seg, end, prev, true))
 		prev = seg
 		city := seg.Get("city").Str
 		if _, ok := places[city]; !ok {

@@ -61,7 +61,7 @@ func SourceTag(source string) string {
 	}
 }
 
-func segmentLine(seg gjson.Result, end time.Time, previous gjson.Result) string {
+func segmentLine(seg gjson.Result, end time.Time, previous gjson.Result, withFeeling bool) string {
 	span := moment(seg.Get("start").Str).Format("01-02 15:04")
 	if end.IsZero() {
 		span += " 起"
@@ -76,8 +76,10 @@ func segmentLine(seg gjson.Result, end time.Time, previous gjson.Result) string 
 	if tag := SourceTag(seg.Get("source").Str); tag != "" {
 		text += "（" + tag + "）"
 	}
-	if feeling := seg.Get("feeling").Str; feeling != "" {
-		text += "｜" + feeling
+	if withFeeling {
+		if feeling := seg.Get("feeling").Str; feeling != "" {
+			text += "｜" + feeling
+		}
 	}
 	return text
 }
@@ -87,7 +89,7 @@ func (s Status) StatusText(calls int) string {
 	if len(s.Timeline.Array()) == 0 {
 		return "现在：还没定"
 	}
-	lines := []string{"现在：" + segmentLine(s.Current(), time.Time{}, gjson.Result{}) + "，到 " + s.Until.Format("15:04")}
+	lines := []string{"现在：" + segmentLine(s.Current(), time.Time{}, gjson.Result{}, true) + "，到 " + s.Until.Format("15:04")}
 	if calls > 0 {
 		lines = append(lines, fmt.Sprintf("放下手机以来被叫了 %d 次", calls))
 	}
@@ -114,14 +116,14 @@ func (s Status) DescribeNow(last time.Time) string {
 	if len(segments) == 0 {
 		return ""
 	}
-	line := segmentLine(s.Current(), time.Time{}, gjson.Result{}) + "，大概到 " + s.Until.Format("15:04")
+	line := segmentLine(s.Current(), time.Time{}, gjson.Result{}, true) + "，大概到 " + s.Until.Format("15:04")
 	for i := len(segments) - 2; i >= 0; i-- {
 		end := moment(segments[i+1].Get("start").Str)
 		if !end.After(last) {
 			break
 		}
 		if segments[i].Get("mode").Str == "away" {
-			return "刚结束：" + segmentLine(segments[i], end, gjson.Result{}) + "；现在：" + line
+			return "刚结束：" + segmentLine(segments[i], end, gjson.Result{}, true) + "；现在：" + line
 		}
 	}
 	return line
@@ -172,7 +174,7 @@ func (s Status) Lines() (today, diary []string) {
 	var previous gjson.Result
 	for i := 0; i+1 < len(segments); i++ {
 		end := moment(segments[i+1].Get("start").Str)
-		today = append(today, segmentLine(segments[i], end, previous))
+		today = append(today, segmentLine(segments[i], end, previous, false))
 		previous = segments[i]
 	}
 	for _, row := range s.Diary.Array() {
@@ -194,9 +196,9 @@ func (s Status) timelineLines() string {
 	for i := start; i < len(segments); i++ {
 		if i+1 < len(segments) {
 			end := moment(segments[i+1].Get("start").Str)
-			lines = append(lines, segmentLine(segments[i], end, previous))
+			lines = append(lines, segmentLine(segments[i], end, previous, false))
 		} else {
-			lines = append(lines, segmentLine(segments[i], time.Time{}, previous)+"（原定到 "+s.Until.Format("15:04")+"）")
+			lines = append(lines, segmentLine(segments[i], time.Time{}, previous, true)+"（原定到 "+s.Until.Format("15:04")+"）")
 		}
 		previous = segments[i]
 	}
