@@ -4,7 +4,6 @@ package chat
 import (
 	"context"
 	"database/sql"
-	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -242,9 +241,6 @@ func (s *Session) botSelf(self int64) int64 {
 	if self != 0 {
 		return self
 	}
-	if s.Online == nil {
-		return 0
-	}
 	return s.Online()
 }
 
@@ -270,18 +266,44 @@ func (s *Session) RecentMessages() []messages.Message {
 	return slices.Clone(s.history[max(0, len(s.history)-20):])
 }
 
+// Emotion 表示角色情绪的三个维度（效价、唤醒度、支配度）。
+type Emotion struct {
+	Valence   float64 `json:"valence"`
+	Arousal   float64 `json:"arousal"`
+	Dominance float64 `json:"dominance"`
+}
+
 // Overview 汇总当前群供 WebConsole 和状态查询使用的运行概览。
-func (s *Session) Overview() map[string]any {
+type Overview struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Preset          string  `json:"preset"`
+	WorkerAlive     bool    `json:"worker_alive"`
+	BackgroundTasks int64   `json:"background_tasks"`
+	Queue           int     `json:"queue"`
+	Unread          int     `json:"unread"`
+	LastLookMs      *int64  `json:"last_look_ms"`
+	LastSpeakMs     *int64  `json:"last_speak_ms"`
+	LastMessageMs   *int64  `json:"last_message_ms"`
+	MutedUntilMs    *int64  `json:"muted_until_ms"`
+	Summary         string  `json:"summary"`
+	Mood            string  `json:"mood"`
+	Emotion         Emotion `json:"emotion"`
+}
+
+// Overview 汇总当前群供 WebConsole 和状态查询使用的运行概览。
+func (s *Session) Overview() Overview {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	ms := func(t time.Time) any {
+	ms := func(t time.Time) *int64 {
 		if t.IsZero() {
 			return nil
 		}
-		return t.UnixMilli()
+		v := t.UnixMilli()
+		return &v
 	}
-	var last, muted any
+	var last, muted *int64
 	unread := unreadCount(s.history[unreadStart(s.history, s.state.Read):], s.Role.Name)
 	if len(s.history) > 0 {
 		last = ms(s.history[len(s.history)-1].Time)
@@ -290,17 +312,21 @@ func (s *Session) Overview() map[string]any {
 		muted = ms(s.mutedUntil)
 	}
 	mood := settle(s.state, now)
-	for i, v := range mood {
-		mood[i] = math.RoundToEven(v*100) / 100
-		if mood[i] == 0 {
-			mood[i] = 0
-		}
-	}
-	return map[string]any{
-		"id": s.ID, "name": s.Role.Name, "preset": s.state.Preset, "worker_alive": s.ctx.Err() == nil,
-		"background_tasks": s.activeTasks.Load(), "queue": len(s.pending), "unread": unread, "last_look_ms": ms(s.lastLook), "last_speak_ms": ms(s.state.Spoke),
-		"last_message_ms": last, "muted_until_ms": muted, "summary": s.state.Summary, "mood": Mood(s.state, false),
-		"emotion": map[string]float64{"valence": mood[0], "arousal": mood[1], "dominance": mood[2]},
+	return Overview{
+		ID:              s.ID,
+		Name:            s.Role.Name,
+		Preset:          s.state.Preset,
+		WorkerAlive:     s.ctx.Err() == nil,
+		BackgroundTasks: s.activeTasks.Load(),
+		Queue:           len(s.pending),
+		Unread:          unread,
+		LastLookMs:      ms(s.lastLook),
+		LastSpeakMs:     ms(s.state.Spoke),
+		LastMessageMs:   last,
+		MutedUntilMs:    muted,
+		Summary:         s.state.Summary,
+		Mood:            Mood(s.state, false),
+		Emotion:         Emotion{Valence: round2(mood[0]), Arousal: round2(mood[1]), Dominance: round2(mood[2])},
 	}
 }
 

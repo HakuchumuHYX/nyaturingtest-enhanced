@@ -21,6 +21,7 @@ import (
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/messages"
+	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
@@ -61,6 +62,22 @@ type match struct {
 
 func rank(a, b match) int { return cmp.Compare(b.score, a.score) }
 
+func decodeFloat32(data []byte, i int) float32 {
+	return math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+}
+
+// DotBlob 计算查询向量与小端 float32 字节切片的点积；长度不匹配时返回 false。
+func DotBlob(query []float32, blob []byte) (float64, bool) {
+	if len(query) == 0 || len(blob) != len(query)*4 {
+		return 0, false
+	}
+	var score float64
+	for i, x := range query {
+		score += float64(x) * float64(decodeFloat32(blob, i))
+	}
+	return score, true
+}
+
 func (index *Index) load() error {
 	var total int
 	if err := index.DB.QueryRow(`SELECT count(*) FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL`, index.Group).Scan(&total); err != nil {
@@ -100,8 +117,8 @@ func (index *Index) load() error {
 		}
 		r.participants = strings.Fields(ids)
 		var norm float64
-		for i := 0; i < width; i++ {
-			v := math.Float32frombits(binary.LittleEndian.Uint32(data[i*4:]))
+		for i := range width {
+			v := decodeFloat32(data, i)
 			norm += float64(v) * float64(v)
 			vectors = append(vectors, v)
 		}
@@ -213,7 +230,7 @@ func Rerank(ctx context.Context, store *webconsole.Store, client *http.Client, e
 	if !rows.IsArray() {
 		return nil, fmt.Errorf("重排结果缺少 results 数组")
 	}
-	result := []Rank{}
+	var result []Rank
 	seen := map[int64]bool{}
 	for _, row := range rows.Array() {
 		id, score := row.Get("index"), row.Get("relevance_score")
@@ -237,7 +254,11 @@ func (index *Index) rerank(ctx context.Context, items []match, queries []string,
 	if summary != "" {
 		all = append(all, summary)
 	}
-	done := make(chan []Rank, len(all))
+	type rerankOutcome struct {
+		ranks []Rank
+		ok    bool
+	}
+	done := make(chan rerankOutcome, len(all))
 	for i, q := range all {
 		go func() {
 			e := index.Config.Rerank
@@ -249,15 +270,15 @@ func (index *Index) rerank(ctx context.Context, items []match, queries []string,
 			if err != nil {
 				log.Warn().Err(err).Msg("重排请求失败")
 			}
-			done <- result
+			done <- rerankOutcome{ranks: result, ok: err == nil}
 		}()
 	}
 	ok := false
 	best := map[int]float64{}
 	for range all {
-		result := <-done
-		ok = ok || result != nil
-		for _, r := range result {
+		outcome := <-done
+		ok = ok || outcome.ok
+		for _, r := range outcome.ranks {
 			best[r.Index] = max(best[r.Index], r.Score)
 		}
 	}
@@ -328,14 +349,13 @@ func (index *Index) About(ctx context.Context, user, name string) (string, strin
 	var personal, shared []string
 	remaining := 1500
 	for _, m := range items {
-		text := []rune(m.row.content)
-		text = text[:min(500, len(text), remaining)]
+		text := prompts.Prefix(m.row.content, min(500, remaining))
 		if slices.Contains(m.row.participants, user) {
-			personal = append(personal, "- "+string(text))
+			personal = append(personal, "- "+text)
 		} else {
-			shared = append(shared, "- "+string(text))
+			shared = append(shared, "- "+text)
 		}
-		remaining -= len(text)
+		remaining -= utf8.RuneCountInString(text)
 		if remaining == 0 {
 			break
 		}
@@ -406,7 +426,7 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 func formatLines(items []match) ([]string, map[string]string) {
 	lines, refs := []string{}, map[string]string{}
 	remaining := 1500
-	for i, item := range items[:min(20, len(items))] {
+	for i, item := range items {
 		if remaining <= 0 {
 			break
 		}
@@ -416,8 +436,8 @@ func formatLines(items []match) ([]string, map[string]string) {
 		if r.correction {
 			tag = "更正|"
 		}
-		line := []rune(fmt.Sprintf("【%s%s|主体:%s|d:%s】%s", tag, ref, cmp.Or(r.name, "无"), r.date, r.content))
-		text := strings.TrimSpace(string(line[:min(remaining, 500, len(line))]))
+		line := fmt.Sprintf("【%s%s|主体:%s|d:%s】%s", tag, ref, cmp.Or(r.name, "无"), r.date, r.content)
+		text := strings.TrimSpace(prompts.Prefix(line, min(remaining, 500)))
 		lines = append(lines, text)
 		refs[ref] = r.id
 		remaining -= utf8.RuneCountInString(text)

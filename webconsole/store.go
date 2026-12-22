@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -19,6 +18,9 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+
+	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 type entry struct {
@@ -43,13 +45,12 @@ func Open(path string) *Store {
 		log.Info().Msg("未设置 webconsole_db，跳过历史记录")
 		return nil
 	}
-	file, err := filepath.Abs(path)
+	dsn, err := storage.SQLiteDSN(path, "mode=rw&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		log.Error().Err(err).Msg("WebConsole 数据库路径无效")
 		return nil
 	}
-	uri := url.URL{Scheme: "file", Path: file}
-	db, err := sql.Open("sqlite", uri.String()+"?mode=rw&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)")
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		log.Error().Err(err).Msg("WebConsole 打开数据库失败")
 		return nil
@@ -178,9 +179,8 @@ func (s *Store) diagnostic(level, message string) {
 		log.Error().Err(err).Msg("WebConsole 压缩诊断日志失败")
 		return
 	}
-	text := []rune(message)
 	s.Record(`INSERT INTO diagnostic_logs(created_at_ms,level,logger_name,plugin_name,message_summary,full_log_gzip)
-		VALUES(?,?,?,'nyaturingtest',?,?)`, now.UnixMilli(), level, name, string(text[:min(2000, len(text))]), compressed.Bytes())
+		VALUES(?,?,?,'nyaturingtest',?,?)`, now.UnixMilli(), level, name, prompts.Prefix(message, 2000), compressed.Bytes())
 }
 
 // CallError 把失败归类为固定分类供统计使用，原始错误保留用于诊断。
@@ -205,11 +205,7 @@ func HTTPError(status int, body string) *CallError {
 	}
 	msg := fmt.Sprintf("HTTP %d", status)
 	if detail := strings.Join(strings.Fields(body), " "); detail != "" {
-		runes := []rune(detail)
-		if len(runes) > 300 {
-			detail = string(runes[:300]) + "..."
-		}
-		msg += ": " + detail
+		msg += ": " + prompts.Limit(detail, 300)
 	}
 	return &CallError{Kind: kind, Err: errors.New(msg)}
 }

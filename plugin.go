@@ -45,7 +45,7 @@ type Plugin struct {
 	handlers sync.WaitGroup
 	namesMu  sync.Mutex
 	namesAt  time.Time
-	names    map[string]any
+	names    map[string]string
 }
 
 // Start 加载配置和已启用群，注册事件处理与定时任务；缺少默认配置时返回 ErrUnconfigured。
@@ -62,7 +62,7 @@ func Start(parent context.Context) (*Plugin, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	// 原版共享 httpx 客户端将重定向交给调用方处理。Embedding 使用独立的 SDK 默认策略。
+	// 不自动跟随重定向，交由调用方处理。
 	client := &http.Client{
 		Transport:     http.DefaultTransport.(*http.Transport).Clone(),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -150,18 +150,13 @@ func (cronLogger) Error(err error, msg string, keysAndValues ...any) {
 }
 
 func getBot(self int64) *zero.Ctx {
-	if self != 0 {
-		return zero.GetBot(self)
-	}
-	var bot *zero.Ctx
-	zero.RangeBot(func(id int64, ctx *zero.Ctx) bool {
-		if id != 0 && ctx != nil {
-			bot = ctx
-			return false
+	if self == 0 {
+		self = onlineBot()
+		if self == 0 {
+			return nil
 		}
-		return true
-	})
-	return bot
+	}
+	return zero.GetBot(self)
 }
 
 func onlineBot() int64 {
@@ -251,7 +246,9 @@ func (p *Plugin) load() error {
 func (p *Plugin) Close() {
 	p.cancel()
 	if p.api != nil {
-		if err := p.api.Shutdown(context.Background()); err != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := p.api.Shutdown(shutdownCtx); err != nil {
 			log.Error().Err(err).Msg("关闭 WebConsole API 失败")
 		}
 	}

@@ -287,11 +287,16 @@ func chunkMessages(lines []materialLine, batch []dayMessage, limit int) ([]strin
 	return chunks, nil
 }
 
-func (t *Timeline) dailyJSON(ctx context.Context, session, prompt string, validate func(gjson.Result) error) (gjson.Result, error) {
+type datedEntry struct {
+	Day  string `json:"day"`
+	Text string `json:"text"`
+}
+
+func (t *Timeline) validatedJSON(ctx context.Context, label string, call func() (gjson.Result, error), validate func(gjson.Result) error) (gjson.Result, error) {
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
 		var result gjson.Result
-		result, err = t.Client.Daily(ctx, session, prompts.JsonSystemPrompt, prompt)
+		result, err = call()
 		if err != nil {
 			kind := webconsole.ErrorKind(err)
 			if ctx.Err() != nil || (kind != "invalid_json" && kind != "length" && kind != "empty_content") {
@@ -301,10 +306,16 @@ func (t *Timeline) dailyJSON(ctx context.Context, session, prompt string, valida
 			return result, nil
 		}
 		if attempt == 0 {
-			t.Client.Store.Warningf("群层结果无效，重试一次: %v", err)
+			t.Client.Store.Warningf("%s结果无效，重试一次: %v", label, err)
 		}
 	}
 	return gjson.Result{}, err
+}
+
+func (t *Timeline) dailyJSON(ctx context.Context, session, prompt string, validate func(gjson.Result) error) (gjson.Result, error) {
+	return t.validatedJSON(ctx, "群层", func() (gjson.Result, error) {
+		return t.Client.Daily(ctx, session, prompts.JsonSystemPrompt, prompt)
+	}, validate)
 }
 
 func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, batch []dayMessage, finalLimit int) (string, error) {
@@ -504,19 +515,19 @@ func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.P
 	}
 	now := time.Now()
 	day := now.Format(time.DateOnly)
-	feed := []any{}
+	feed := []datedEntry{}
 	var recent []string
 	for _, row := range status.Feed.Array() {
 		date := row.Get("day").Str
 		if date > now.AddDate(0, 0, -3).Format(time.DateOnly) && date != day {
-			feed = append(feed, row.Value())
+			feed = append(feed, datedEntry{Day: date, Text: row.Get("text").Str})
 			recent = append(recent, datedLine(row))
 		}
 	}
 	args := map[string]string{"day": day, "name": role.Name, "life": cmp.Or(life, role.Seed), "plan": cmp.Or(status.Plan, "(无)"),
 		"city": cmp.Or(status.Current().Get("city").Str, "(不知道)"), "month": now.Format("2006年01月"),
-		"get_time_description": prompts.TimeInfo(time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, now.Location())),
-		"recent":               cmp.Or(strings.Join(recent, "\n"), "(无)"), "bottom_lines": bullets(role.BottomLines)}
+		"time_info": prompts.TimeInfo(time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, now.Location())),
+		"recent":    cmp.Or(strings.Join(recent, "\n"), "(无)"), "bottom_lines": bullets(role.BottomLines)}
 	queries, err := t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompts.Render(prompts.FeedQueries, args))
 	if err != nil {
 		t.Client.Store.Warningf("动态生成失败: %v", err)
@@ -561,11 +572,14 @@ func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.P
 	}
 	before := len(feed)
 	for _, item := range picked.Get("items").Array() {
-		text := strings.TrimSpace(item.String())
+		if item.Type != gjson.String {
+			continue
+		}
+		text := strings.TrimSpace(item.Str)
 		if text == "" {
 			continue
 		}
-		feed = append(feed, map[string]string{"day": day, "text": prompts.Prefix(text, 150)})
+		feed = append(feed, datedEntry{Day: day, Text: prompts.Prefix(text, 150)})
 		if len(feed)-before == 6 {
 			break
 		}
@@ -596,25 +610,14 @@ func cleanLines(raw gjson.Result, limit int) []string {
 
 // 业务输出无效时再试一次。传输层重试由客户端负责，群层走独立的严格校验。
 func (t *Timeline) writeGrowth(ctx context.Context, preset, key, prompt string) (gjson.Result, error) {
-	var err error
-	for attempt := 0; attempt < 2; attempt++ {
-		var result gjson.Result
-		result, err = t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompt)
-		if err != nil {
-			kind := webconsole.ErrorKind(err)
-			if ctx.Err() != nil || (kind != "invalid_json" && kind != "length" && kind != "empty_content") {
-				return gjson.Result{}, err
-			}
-		} else if strings.TrimSpace(result.Get(key).Str) != "" && (key != "diary" || result.Get("plan").Type == gjson.String) {
-			return result, nil
-		} else {
-			err = fmt.Errorf("%s 输出无效", key)
+	return t.validatedJSON(ctx, "成长", func() (gjson.Result, error) {
+		return t.Client.Generate(ctx, "persona:"+preset, prompts.JsonSystemPrompt, prompt)
+	}, func(result gjson.Result) error {
+		if strings.TrimSpace(result.Get(key).Str) == "" || (key == "diary" && result.Get("plan").Type != gjson.String) {
+			return fmt.Errorf("%s 输出无效", key)
 		}
-		if attempt == 0 {
-			t.Client.Store.Warningf("成长结果无效，重试一次: %v", err)
-		}
-	}
-	return gjson.Result{}, err
+		return nil
+	})
 }
 
 func (t *Timeline) writeLife(ctx context.Context, preset string, role config.Preset, day time.Time, life string, facts, styles, diary, feed []string) (gjson.Result, error) {
@@ -635,26 +638,39 @@ func (t *Timeline) writeLife(ctx context.Context, preset string, role config.Pre
 	return t.writeGrowth(ctx, preset, "life", prompts.Render(prompts.PersonaLife, args))
 }
 
-// Grow 从各群和人生线水位补齐到昨天，按天整理群层、日记和人生线；某天失败即返回，下次从此处继续。
-func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, groups []Group, stats *GrowthStats) error {
-	stats.Updated = []string{}
-	stats.Blocked = []string{}
-	defer func() { slices.Sort(stats.Updated); slices.Sort(stats.Blocked) }()
-	now := time.Now()
-	yesterday := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, time.Local)
-	first := yesterday
-	var layers []layer
+type growthState struct {
+	first     time.Time
+	yesterday time.Time
+	layers    []layer
+	life      string
+	last      string
+	facts     []string
+	initial   gjson.Result
+}
+
+type dayGrowth struct {
+	date      string
+	status    Status
+	diaryDue  bool
+	diary     gjson.Result
+	diaryText string
+	plan      string
+	growth    gjson.Result
+}
+
+func (t *Timeline) loadGrowthState(ctx context.Context, preset string, role config.Preset, groups []Group, yesterday time.Time, stats *GrowthStats) (growthState, error) {
+	state := growthState{first: yesterday, yesterday: yesterday, facts: []string{}}
 	for _, g := range groups {
 		l := layer{Group: g, journal: []string{}}
 		var journal string
 		err := t.DB.QueryRowContext(g.Context, `SELECT text,journal,coalesce(digested_until,'') FROM nyabot_persona_group
 			WHERE session_id=? AND preset=?`, g.ID, preset).Scan(&l.text, &journal, &l.until)
 		if err != nil && err != sql.ErrNoRows {
-			return err
+			return state, err
 		}
 		if journal != "" {
 			if err := json.Unmarshal([]byte(journal), &l.journal); err != nil {
-				return err
+				return state, err
 			}
 		}
 		if l.until == "" {
@@ -665,53 +681,230 @@ func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, 
 				digested_until=excluded.digested_until WHERE coalesce(digested_until,'')=''
 				RETURNING cast(digested_until AS text)`, g.ID, preset, baseline).Scan(&l.until)
 			if err != nil {
-				return err
+				return state, err
 			}
 		}
 		d, err := time.ParseInLocation(time.DateOnly, l.until, time.Local)
 		if err != nil {
-			return err
+			return state, err
 		}
-		if next := d.AddDate(0, 0, 1); next.Before(first) {
-			first = next
+		if next := d.AddDate(0, 0, 1); next.Before(state.first) {
+			state.first = next
 		}
-		layers = append(layers, l)
+		state.layers = append(state.layers, l)
 	}
-	var life, last, pending string
-	err := t.DB.QueryRow(`SELECT text,coalesce(last_digest,''),pending_facts FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&life, &last, &pending)
+	var pending string
+	err := t.DB.QueryRow(`SELECT text,coalesce(last_digest,''),pending_facts FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&state.life, &state.last, &pending)
 	if err != nil && err != sql.ErrNoRows {
-		return err
+		return state, err
 	}
-	var facts []string
-	if last != "" {
-		stats.LifeUntil = new(last)
+	if state.last != "" {
+		stats.LifeUntil = new(state.last)
 	}
 	if pending != "" {
-		if err := json.Unmarshal([]byte(pending), &facts); err != nil {
-			return err
+		if err := json.Unmarshal([]byte(pending), &state.facts); err != nil {
+			return state, err
 		}
 	}
 	// 初始化结果先供群层和日记使用，历史与首个成功日期的结果一起提交。
-	var initial gjson.Result
-	if life == "" && len(layers) > 0 {
-		initial, err = t.writeLife(ctx, preset, role, yesterday, "", nil, nil, nil, nil)
+	if state.life == "" && len(state.layers) > 0 {
+		initial, err := t.writeLife(ctx, preset, role, yesterday, "", nil, nil, nil, nil)
 		if err != nil {
 			stats.LifeFailed = true
+			return state, err
+		}
+		state.initial = initial
+		state.life = strings.TrimSpace(initial.Get("life").Str)
+		state.last = yesterday.Format(time.DateOnly)
+	}
+	return state, nil
+}
+
+func (t *Timeline) generateDayGrowth(ctx context.Context, preset string, role config.Preset, state *growthState, day time.Time, dayFacts, wishes, styles []string, stats *GrowthStats) (dayGrowth, error) {
+	date := day.Format(time.DateOnly)
+	status, err := Load(t.DB, preset)
+	if err != nil {
+		return dayGrowth{}, err
+	}
+	_, previous := status.Lines()
+	var segments, cities, weather, lifeDiary []string
+	places := map[string]gjson.Result{}
+	timeline := status.Timeline.Array()
+	var prev gjson.Result
+	for i, seg := range timeline {
+		if !strings.HasPrefix(seg.Get("start").Str, date) {
+			continue
+		}
+		end := status.Until
+		if i+1 < len(timeline) {
+			end = moment(timeline[i+1].Get("start").Str)
+		}
+		segments = append(segments, segmentLine(seg, end, prev))
+		prev = seg
+		city := seg.Get("city").Str
+		if _, ok := places[city]; !ok {
+			cities = append(cities, city)
+		}
+		places[city] = seg
+	}
+	for _, entry := range status.Diary.Array() {
+		if d := entry.Get("day").Str; state.last < d && d <= date {
+			lifeDiary = append(lifeDiary, datedLine(entry))
+		}
+	}
+	args := map[string]string{
+		"name": role.Name, "day": date, "life": state.life,
+		"profile":   bullets(role.Profile),
+		"previous":  cmp.Or(strings.Join(previous[max(0, len(previous)-7):], "\n"), "(无)"),
+		"next_days": prompts.NextDays(day), "timeline": strings.Join(segments, "\n"),
+		"life_facts": cmp.Or(bullets(dayFacts), "(无)"), "wishes": cmp.Or(bullets(wishes), "(无)"),
+		"plan": cmp.Or(status.Plan, "(无)"), "weather": "(不知道)",
+	}
+	out := dayGrowth{
+		date:     date,
+		status:   status,
+		diaryDue: status.Timeline.Exists() && status.DiaryUntil < date,
+	}
+	if out.diaryDue && len(segments) > 0 {
+		for _, city := range cities {
+			if line := external.WeatherOn(ctx, t.Client.Store, t.HTTP, places[city], date); line != "" {
+				weather = append(weather, line)
+			}
+		}
+		args["weather"] = cmp.Or(strings.Join(weather, "\n"), "(不知道)")
+		diary, err := t.writeGrowth(ctx, preset, "diary", prompts.Render(prompts.Diary, args))
+		if err != nil {
+			stats.DiaryFailed = true
+			return out, err
+		}
+		out.diary = diary
+		out.diaryText = strings.TrimSpace(diary.Get("diary").Str)
+		out.plan = strings.TrimSpace(diary.Get("plan").Str)
+		lifeDiary = append(lifeDiary, day.Format("01-02")+" "+out.diaryText)
+	}
+	// 首次初始化后也可能已有当天的自我陈述。补做较早的群层时先积攒素材，避免人生线日期倒退。
+	if state.last <= date && (len(state.facts) > 0 || state.last <= day.AddDate(0, 0, -7).Format(time.DateOnly)) {
+		growth, err := t.writeLife(ctx, preset, role, day, state.life, state.facts, styles, lifeDiary, status.RecentFeed())
+		if err != nil {
+			stats.LifeFailed = true
+			return out, err
+		}
+		out.growth = growth
+		state.life = strings.TrimSpace(growth.Get("life").Str)
+		state.last = date
+		state.facts = []string{}
+	}
+	return out, nil
+}
+
+func (t *Timeline) commitDayGrowth(ctx context.Context, preset string, state *growthState, changed []*layer, out dayGrowth) error {
+	// 同一天的群层和共享结果一起提交，避免日记失败后丢失当天素材。
+	err := storage.Write(t.DB, func(tx *sql.Tx) error {
+		for _, l := range changed {
+			if err := l.Context.Err(); err != nil {
+				return err
+			}
+			journal, err := json.Marshal(l.journal)
+			if err != nil {
+				return err
+			}
+			updated, err := tx.ExecContext(l.Context, `UPDATE nyabot_persona_group
+				SET text=?,journal=?,digested_until=?
+				WHERE session_id=? AND preset=? AND digested_until=?`,
+				l.text, string(journal), out.date, l.ID, preset, l.until)
+			if err != nil {
+				return err
+			}
+			count, err := updated.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if count != 1 {
+				return fmt.Errorf("群层水位已变化，放弃过期结果")
+			}
+			if l.result.Exists() {
+				changes := cmp.Or(strings.TrimSpace(l.result.Get("changes").Str), "无")
+				_, err = tx.Exec(`INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('group',?,?,?,?)`,
+					l.ID+":"+preset, out.date, l.text, changes)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if out.diaryDue && !out.diary.Exists() {
+			if _, err := tx.ExecContext(ctx, `UPDATE nyabot_persona_status SET diary_until=? WHERE preset=?`, out.date, preset); err != nil {
+				return err
+			}
+		}
+		if out.diary.Exists() {
+			entries := out.status.Diary.Array()
+			list := make([]datedEntry, 0, min(len(entries), 13)+1)
+			for _, entry := range entries[max(0, len(entries)-13):] {
+				list = append(list, datedEntry{Day: entry.Get("day").Str, Text: entry.Get("text").Str})
+			}
+			list = append(list, datedEntry{Day: out.date, Text: out.diaryText})
+			encoded, err := json.Marshal(list)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE nyabot_persona_status SET diary=?,plan=?,diary_until=? WHERE preset=?`,
+				string(encoded), out.plan, out.date, preset); err != nil {
+				return err
+			}
+		}
+		if state.initial.Exists() {
+			_, err := tx.ExecContext(ctx, `INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('life',?,?,?,?)`,
+				preset, state.yesterday.Format(time.DateOnly), strings.TrimSpace(state.initial.Get("life").Str), "[初始化] "+strings.TrimSpace(state.initial.Get("changes").Str))
+			if err != nil {
+				return err
+			}
+		}
+		if out.growth.Exists() {
+			_, err := tx.ExecContext(ctx, `INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('life',?,?,?,?)`,
+				preset, out.date, state.life, strings.TrimSpace(out.growth.Get("changes").Str))
+			if err != nil {
+				return err
+			}
+		}
+		pending, err := json.Marshal(state.facts)
+		if err != nil {
 			return err
 		}
-		life = strings.TrimSpace(initial.Get("life").Str)
-		last = yesterday.Format(time.DateOnly)
+		_, err = tx.Exec(`INSERT INTO nyabot_persona_life(preset,text,last_digest,pending_facts) VALUES(?,?,nullif(?,''),?)
+			ON CONFLICT(preset) DO UPDATE SET text=excluded.text,last_digest=excluded.last_digest,pending_facts=excluded.pending_facts`,
+			preset, state.life, state.last, string(pending))
+		return err
+	})
+	if err != nil {
+		return err
 	}
-	for day := first; !day.After(yesterday); day = day.AddDate(0, 0, 1) {
+	for _, l := range changed {
+		l.until = out.date
+	}
+	return nil
+}
+
+// Grow 从各群和人生线水位补齐到昨天，按天整理群层、日记和人生线；某天失败即返回，下次从此处继续。
+func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, groups []Group, stats *GrowthStats) error {
+	stats.Updated = []string{}
+	stats.Blocked = []string{}
+	defer func() { slices.Sort(stats.Updated); slices.Sort(stats.Blocked) }()
+	now := time.Now()
+	yesterday := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, time.Local)
+	state, err := t.loadGrowthState(ctx, preset, role, groups, yesterday, stats)
+	if err != nil {
+		return err
+	}
+	for day := state.first; !day.After(yesterday); day = day.AddDate(0, 0, 1) {
 		date := day.Format(time.DateOnly)
 		var dayFacts, wishes, styles []string
 		var changed []*layer
-		for i := range layers {
-			l := &layers[i]
+		for i := range state.layers {
+			l := &state.layers[i]
 			if l.until >= date {
 				continue
 			}
-			if err := t.groupDay(l, role, life, day); err != nil {
+			if err := t.groupDay(l, role, state.life, day); err != nil {
 				stats.Blocked = append(stats.Blocked, l.ID)
 				return err
 			}
@@ -719,170 +912,26 @@ func (t *Timeline) Grow(ctx context.Context, preset string, role config.Preset, 
 			dayFacts = append(dayFacts, cleanLines(l.result.Get("life_facts"), 6)...)
 			wishes = append(wishes, cleanLines(l.result.Get("wishes"), 2)...)
 		}
-		for _, l := range layers {
+		for _, l := range state.layers {
 			if _, tail, ok := strings.Cut(l.text, "【在这个群的样子】"); ok {
 				style, _, _ := strings.Cut(tail, "【")
 				styles = append(styles, fmt.Sprintf("[群%d]\n%s", len(styles)+1, strings.TrimSpace("【在这个群的样子】"+style)))
 			}
 		}
-		if len(changed) == 0 && !initial.Exists() {
+		if len(changed) == 0 && !state.initial.Exists() {
 			continue
 		}
-		facts = append(facts, dayFacts...)
-		status, err := Load(t.DB, preset)
+		state.facts = append(state.facts, dayFacts...)
+		out, err := t.generateDayGrowth(ctx, preset, role, &state, day, dayFacts, wishes, styles, stats)
 		if err != nil {
 			return err
 		}
-		_, previous := status.Lines()
-		var segments, cities, weather, lifeDiary []string
-		places := map[string]gjson.Result{}
-		timeline := status.Timeline.Array()
-		var prev gjson.Result
-		for i, seg := range timeline {
-			if !strings.HasPrefix(seg.Get("start").Str, date) {
-				continue
-			}
-			end := status.Until
-			if i+1 < len(timeline) {
-				end = moment(timeline[i+1].Get("start").Str)
-			}
-			segments = append(segments, segmentLine(seg, end, prev))
-			prev = seg
-			city := seg.Get("city").Str
-			if _, ok := places[city]; !ok {
-				cities = append(cities, city)
-			}
-			places[city] = seg
-		}
-		for _, entry := range status.Diary.Array() {
-			if d := entry.Get("day").Str; last < d && d <= date {
-				lifeDiary = append(lifeDiary, datedLine(entry))
-			}
-		}
-		args := map[string]string{
-			"name": role.Name, "day": date, "life": life,
-			"profile":   bullets(role.Profile),
-			"previous":  cmp.Or(strings.Join(previous[max(0, len(previous)-7):], "\n"), "(无)"),
-			"next_days": prompts.NextDays(day), "timeline": strings.Join(segments, "\n"),
-			"life_facts": cmp.Or(bullets(dayFacts), "(无)"), "wishes": cmp.Or(bullets(wishes), "(无)"),
-			"plan": cmp.Or(status.Plan, "(无)"), "weather": "(不知道)",
-		}
-		var diary, growth gjson.Result
-		var diaryText, plan string
-		diaryDue := status.Timeline.Exists() && status.DiaryUntil < date
-		if diaryDue && len(segments) > 0 {
-			stats.DiaryFailed = true
-			for _, city := range cities {
-				if line := external.WeatherOn(ctx, t.Client.Store, t.HTTP, places[city], date); line != "" {
-					weather = append(weather, line)
-				}
-			}
-			args["weather"] = cmp.Or(strings.Join(weather, "\n"), "(不知道)")
-			diary, err = t.writeGrowth(ctx, preset, "diary", prompts.Render(prompts.Diary, args))
-			if err != nil {
-				return err
-			}
-			diaryText = strings.TrimSpace(diary.Get("diary").Str)
-			plan = strings.TrimSpace(diary.Get("plan").Str)
-			stats.DiaryFailed = false
-			lifeDiary = append(lifeDiary, day.Format("01-02")+" "+diaryText)
-		}
-		// 首次初始化后也可能已有当天的自我陈述。补做较早的群层时先积攒素材，避免人生线日期倒退。
-		if last <= date && (len(facts) > 0 || last <= day.AddDate(0, 0, -7).Format(time.DateOnly)) {
-			stats.LifeFailed = true
-			growth, err = t.writeLife(ctx, preset, role, day, life, facts, styles, lifeDiary, status.RecentFeed())
-			if err != nil {
-				return err
-			}
-			stats.LifeFailed = false
-			life = strings.TrimSpace(growth.Get("life").Str)
-			last = date
-			facts = nil
-		}
-		// 同一天的群层和共享结果一起提交，避免日记失败后丢失当天素材。
-		err = storage.Write(t.DB, func(tx *sql.Tx) error {
-			for _, l := range changed {
-				if err := l.Context.Err(); err != nil {
-					return err
-				}
-				journal, err := json.Marshal(l.journal)
-				if err != nil {
-					return err
-				}
-				updated, err := tx.ExecContext(l.Context, `UPDATE nyabot_persona_group
-					SET text=?,journal=?,digested_until=?
-					WHERE session_id=? AND preset=? AND digested_until=?`,
-					l.text, string(journal), date, l.ID, preset, l.until)
-				if err != nil {
-					return err
-				}
-				count, err := updated.RowsAffected()
-				if err != nil {
-					return err
-				}
-				if count != 1 {
-					return fmt.Errorf("群层水位已变化，放弃过期结果")
-				}
-				if l.result.Exists() {
-					changes := cmp.Or(strings.TrimSpace(l.result.Get("changes").Str), "无")
-					_, err = tx.Exec(`INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('group',?,?,?,?)`,
-						l.ID+":"+preset, date, l.text, changes)
-					if err != nil {
-						return err
-					}
-				}
-				l.until = date
-			}
-			if diaryDue && !diary.Exists() {
-				if _, err := tx.ExecContext(ctx, `UPDATE nyabot_persona_status SET diary_until=? WHERE preset=?`, date, preset); err != nil {
-					return err
-				}
-			}
-			if diary.Exists() {
-				entries := status.Diary.Array()
-				list := []any{}
-				for _, entry := range entries[max(0, len(entries)-13):] {
-					list = append(list, entry.Value())
-				}
-				list = append(list, map[string]string{"day": date, "text": diaryText})
-				encoded, err := json.Marshal(list)
-				if err != nil {
-					return err
-				}
-				if _, err := tx.Exec(`UPDATE nyabot_persona_status SET diary=?,plan=?,diary_until=? WHERE preset=?`,
-					string(encoded), plan, date, preset); err != nil {
-					return err
-				}
-			}
-			if initial.Exists() {
-				_, err := tx.ExecContext(ctx, `INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('life',?,?,?,?)`,
-					preset, yesterday.Format(time.DateOnly), strings.TrimSpace(initial.Get("life").Str), "[初始化] "+strings.TrimSpace(initial.Get("changes").Str))
-				if err != nil {
-					return err
-				}
-			}
-			if growth.Exists() {
-				_, err := tx.ExecContext(ctx, `INSERT INTO nyabot_persona_history(scope,key,date,text,changes) VALUES('life',?,?,?,?)`,
-					preset, date, life, strings.TrimSpace(growth.Get("changes").Str))
-				if err != nil {
-					return err
-				}
-			}
-			pending, err := json.Marshal(append([]string{}, facts...))
-			if err != nil {
-				return err
-			}
-			_, err = tx.Exec(`INSERT INTO nyabot_persona_life(preset,text,last_digest,pending_facts) VALUES(?,?,nullif(?,''),?)
-				ON CONFLICT(preset) DO UPDATE SET text=excluded.text,last_digest=excluded.last_digest,pending_facts=excluded.pending_facts`,
-				preset, life, last, string(pending))
-			return err
-		})
-		if err != nil {
+		if err := t.commitDayGrowth(ctx, preset, &state, changed, out); err != nil {
 			return err
 		}
-		initial = gjson.Result{}
-		if last != "" {
-			stats.LifeUntil = new(last)
+		state.initial = gjson.Result{}
+		if state.last != "" {
+			stats.LifeUntil = new(state.last)
 		}
 		for _, l := range changed {
 			if l.result.Exists() && !slices.Contains(stats.Updated, l.ID) {

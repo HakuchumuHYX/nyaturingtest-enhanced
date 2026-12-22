@@ -160,9 +160,9 @@ func Blob(v []float32) []byte {
 	return data
 }
 
-// Save 补齐候选记忆的向量，并在同一事务里执行可选回调、替换旧记忆和写入新记忆。
+// save 补齐候选记忆的向量，并在同一事务里执行可选回调、替换旧记忆和写入新记忆。
 // 向量请求失败时仍保存记忆，向量留待每日维护补算。
-func (index *Index) Save(ctx context.Context, items []candidate, batch []messages.Message, update func(*sql.Tx) error) error {
+func (index *Index) save(ctx context.Context, items []candidate, batch []messages.Message, update func(*sql.Tx) error) error {
 	texts := make([]string, len(items))
 	for i, item := range items {
 		texts[i] = item.content
@@ -239,7 +239,7 @@ func (index *Index) Save(ctx context.Context, items []candidate, batch []message
 				return err
 			}
 		}
-		return ctx.Err()
+		return nil
 	})
 	if err == nil {
 		index.loaded = nil
@@ -253,7 +253,7 @@ func (index *Index) Correct(ctx context.Context, feedback gjson.Result, batch []
 	if len(items) == 0 {
 		return nil
 	}
-	return index.Save(ctx, items, batch, nil)
+	return index.save(ctx, items, batch, nil)
 }
 
 type episodeMessage struct {
@@ -383,7 +383,7 @@ func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, no
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
-	threads, err := OpenThreads(index.DB, index.Group, batch, true)
+	threads, err := OpenThreads(index.DB, index.Group, batch, true, true)
 	if err != nil {
 		return err
 	}
@@ -399,7 +399,7 @@ func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, no
 	}
 	items := candidates(result.Get("facts"), batch, bot, nil, names, false)
 	items = append(items, candidates(result.Get("episodes"), batch, bot, nil, nil, true)...)
-	return index.Save(ctx, items, batch, func(tx *sql.Tx) error {
+	return index.save(ctx, items, batch, func(tx *sql.Tx) error {
 		if err := threads.Close(tx, result.Get("threads_done")); err != nil {
 			return err
 		}

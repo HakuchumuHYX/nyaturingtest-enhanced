@@ -29,6 +29,11 @@ var (
 	errAway       = errors.New("角色已离开，暂停本轮看群")
 )
 
+type llmCallError struct{ err error }
+
+func (e llmCallError) Error() string { return e.err.Error() }
+func (e llmCallError) Unwrap() error { return e.err }
+
 // decide 根据被叫、对话延续、戳一戳和节奏决定本轮是否看群，以及需要的发言意愿门槛。
 func (s *Session) decide(unread []messages.Message, now time.Time, state storage.State) (string, float64, time.Duration) {
 	conversation, poke := false, false
@@ -95,7 +100,7 @@ func (s *Session) statusFields(fields map[string]any, preset string, previousLoo
 }
 
 func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool, previousLook time.Time) (gjson.Result, memory.Threads, map[string]string, error) {
-	threads, err := memory.OpenThreads(s.DB, s.ID, unread, false)
+	threads, err := memory.OpenThreads(s.DB, s.ID, unread, true, false)
 	if err != nil {
 		return gjson.Result{}, memory.Threads{}, nil, err
 	}
@@ -120,7 +125,10 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 		return gjson.Result{}, memory.Threads{}, nil, err
 	}
 	feedback, err := s.Feedback.Generate(s.ctx, s.ID, prompts.FeedbackSystemPrompt, prompt)
-	return feedback, threads, refs, err
+	if err != nil {
+		return feedback, threads, refs, llmCallError{err: err}
+	}
+	return feedback, threads, refs, nil
 }
 
 // 同一轮固定消息顺序与时间边界，只刷新异步修改过的内容，不把新收到的消息或延后时间戳带入本轮。
@@ -203,6 +211,20 @@ func unreadStart(history []messages.Message, read time.Time) int {
 	return start
 }
 
+type turnContext struct {
+	state        storage.State
+	fields       map[string]any
+	profiles     []profile
+	feedback     gjson.Result
+	threads      memory.Threads
+	actions      turnActions
+	focus        int
+	previousLook time.Time
+	history      []messages.Message
+	unread       []messages.Message
+	start        int
+}
+
 // process 执行一次看群流程：判断离开或爬楼、请求观察者、更新状态、决定是否发言并分发回复。
 func (s *Session) process(history, incoming []messages.Message, self int64) time.Duration {
 	state := s.Snapshot()
@@ -281,7 +303,16 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	s.mu.Lock()
 	s.lastLook = now
 	s.mu.Unlock()
-	fields := s.inputs(state, history[:start], unread, now)
+	turn, speak, wait := s.observeTurn(self, state, history, unread, start, trigger, threshold, previousLook, now, skipped, glancing, missed)
+	if !speak {
+		return wait
+	}
+	s.respondTurn(self, turn)
+	return 0
+}
+
+func (s *Session) observeTurn(self int64, state storage.State, history, unread []messages.Message, start int, trigger string, threshold float64, previousLook, now time.Time, skipped int, glancing bool, missed []string) (turnContext, bool, time.Duration) {
+	fields, initialProfiles := s.buildInputs(state, history[:start], unread, now)
 	if skipped > 0 {
 		line := fmt.Sprintf("这段一共 %d 条，你都翻过了", skipped)
 		if glancing {
@@ -292,21 +323,22 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
 		if errors.Is(err, errAway) || s.ctx.Err() != nil {
-			return 0
+			return turnContext{}, false, 0
 		}
 		log.Error().Err(err).Msg("请求反馈失败")
-		if threads.Items == nil {
-			return 180 * time.Second
+		var callErr llmCallError
+		if !errors.As(err, &callErr) {
+			return turnContext{}, false, 180 * time.Second
 		}
 	}
 	s.refreshMessages(nil, unread, -1)
 	valid, err := s.apply(unread, feedback, false, glancing)
 	if err != nil {
 		if s.ctx.Err() != nil {
-			return 0
+			return turnContext{}, false, 0
 		}
 		s.Store.Warningf("保存看群状态失败: %v", err)
-		return 180 * time.Second
+		return turnContext{}, false, 180 * time.Second
 	}
 	selfShare := share(history, s.Role.Name, now)
 	speak := trigger == "relevant"
@@ -344,11 +376,28 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if !speak {
 		s.actions(self, actions)
 		if !valid {
-			return 180 * time.Second
+			return turnContext{}, false, 180 * time.Second
 		}
-		return 0
+		return turnContext{}, false, 0
 	}
-	state = s.Snapshot()
+	return turnContext{
+		state:        s.Snapshot(),
+		fields:       fields,
+		profiles:     initialProfiles,
+		feedback:     feedback,
+		threads:      threads,
+		actions:      actions,
+		focus:        focus,
+		previousLook: previousLook,
+		history:      history,
+		unread:       unread,
+		start:        start,
+	}, true, 0
+}
+
+func (s *Session) respondTurn(self int64, turn turnContext) {
+	state, fields, feedback, threads := turn.state, turn.fields, turn.feedback, turn.threads
+	history, unread, start, focus := turn.history, turn.unread, turn.start, turn.focus
 	fields["summary"] = prompts.Limit(state.Summary, 1200)
 	fields["mood"] = Mood(state, false)
 
@@ -358,7 +407,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	}
 	// 关系用沉淀后的好感度，上次见面天数保留看群开始时的值。
 	previousDays := map[string]*int{}
-	for _, p := range fields["related_profiles"].([]profile) {
+	for _, p := range turn.profiles {
 		previousDays[p.User] = p.Days
 	}
 	profiles := s.profiles(unread, time.Now())
@@ -373,7 +422,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		older, err := storage.History(s.DB, s.ID, history[max(0, start-20)].Time, 20)
 		if err != nil {
 			s.Store.Warningf("读取聊天历史失败: %v", err)
-			return 0
+			return
 		}
 		var lines []string
 		for _, m := range older {
@@ -398,6 +447,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	args := map[string]string{}
 	keys := prompts.ChatFields
 	var album map[string]images.Media
+	var err error
 	if s.Settings.Image.Model != "" {
 		args["photo_guideline"] = prompts.PhotoGuideline
 		args["photo_output"] = prompts.PhotoOutput
@@ -411,12 +461,12 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 			s.Store.Warningf("读取相册失败: %v", err)
 		}
 	}
-	status, err = s.statusFields(fields, state.Preset, previousLook)
+	status, err := s.statusFields(fields, state.Preset, turn.previousLook)
 	if err != nil {
 		if !errors.Is(err, errAway) && s.ctx.Err() == nil {
 			s.Store.Warningf("刷新人设失败: %v", err)
 		}
-		return 0
+		return
 	}
 	fields["diary"] = status.ChatDiary(threads.Since)
 	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
@@ -437,22 +487,22 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	prompt, err := prompts.Dynamic(prompts.Chat, keys, fields, args)
 	if err != nil {
 		s.Store.Warningf("生成聊天提示失败: %v", err)
-		return 0
+		return
 	}
 	answer, err := s.Chat.Generate(s.ctx, s.ID, prompts.ChatSystemPrompt, prompt, inputs...)
 	if err != nil {
 		log.Error().Err(err).Msg("生成聊天回复失败")
 	}
 	if s.ctx.Err() != nil {
-		return 0
+		return
 	}
-	s.actions(self, actions)
+	s.actions(self, turn.actions)
 	if err != nil || !answer.Get("reply").IsArray() || s.ctx.Err() != nil {
-		return 0
+		return
 	}
 	replies := parseReplies(answer.Get("reply").Array(), album, true)
 	if len(replies) == 0 {
-		return 0
+		return
 	}
 	s.partners = map[string]bool{}
 	if statusUpdate := answer.Get("status"); statusUpdate.IsObject() {
@@ -467,7 +517,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		}
 	}
 	for i, m := range unread {
-		if fields["focus"] != nil && i != focus {
+		if focus >= 0 && i != focus {
 			continue
 		}
 		if m.User != "" && m.Name != s.Role.Name && m.User != messages.GroupBot {
@@ -477,12 +527,11 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if delay := time.Until(state.Spoke.Add(16 * time.Second)); delay > 0 {
 		select {
 		case <-s.ctx.Done():
-			return 0
+			return
 		case <-time.After(delay):
 		}
 	}
 	s.dispatch(self, replies, history, unread, album)
-	return 0
 }
 
 type reply struct {
@@ -498,8 +547,12 @@ func parseReplies(items []gjson.Result, album map[string]images.Media, allowPhot
 			continue
 		}
 		r := reply{}
-		if content := item.Get("content"); content.Type != gjson.False && !(content.Type == gjson.Number && content.Float() == 0) {
-			r.content = strings.TrimSpace(content.String())
+		if content := item.Get("content"); content.Exists() && content.Type != gjson.Null {
+			if content.Type != gjson.String {
+				log.Warn().Str("raw", content.Raw).Msg("回复 content 字段不是字符串，已忽略")
+			} else {
+				r.content = strings.TrimSpace(content.Str)
+			}
 		}
 		rawTarget := item.Get("target_id")
 		if rawTarget.Type == gjson.Number && rawTarget.Int() != 0 && rawTarget.Float() == float64(rawTarget.Int()) {
@@ -564,15 +617,17 @@ func (s *Session) preparePhoto(item reply, album map[string]images.Media) (image
 }
 
 // dispatch 按顺序发送回复，每条之间模拟打字停顿；发送失败或会话结束时回收未发出的媒体。
-func (s *Session) dispatch(self int64, replies []reply, history, unread []messages.Message, album map[string]images.Media) {
+// 至少成功发出一条消息时返回 true。
+func (s *Session) dispatch(self int64, replies []reply, history, unread []messages.Message, album map[string]images.Media) bool {
 	type part struct {
 		text  string
 		media images.Media
 	}
+	sent := false
 	photoUsed, stickerUsed := false, false
 	for i, item := range replies {
 		if !s.canSend() {
-			return
+			return sent
 		}
 		var outgoing []part
 		if item.content != "" {
@@ -605,15 +660,18 @@ func (s *Session) dispatch(self int64, replies []reply, history, unread []messag
 			target = ""
 		}
 		for j, p := range outgoing {
-			attempted, err := s.sendOne(self, p.text, target, p.media)
+			attempted, ok, err := s.sendOne(self, p.text, target, p.media)
 			if err != nil {
 				s.Store.Warningf("发送消息失败: %v", err)
+			}
+			if ok {
+				sent = true
 			}
 			if !attempted {
 				for _, left := range outgoing[j:] {
 					s.Images.Discard(left.media)
 				}
-				return
+				return sent
 			}
 			target = ""
 			text := p.text
@@ -624,10 +682,11 @@ func (s *Session) dispatch(self int64, replies []reply, history, unread []messag
 				for _, left := range outgoing[j+1:] {
 					s.Images.Discard(left.media)
 				}
-				return
+				return sent
 			}
 		}
 	}
+	return sent
 }
 
 func (s *Session) pause(text string) bool {
@@ -654,11 +713,11 @@ func (s *Session) canSend() bool {
 	return s.ctx.Err() == nil && !s.mutedUntil.After(time.Now())
 }
 
-func (s *Session) sendOne(self int64, content, target string, media images.Media) (bool, error) {
+func (s *Session) sendOne(self int64, content, target string, media images.Media) (attempted, sent bool, err error) {
 	s.sending.Lock()
 	defer s.sending.Unlock()
 	if !s.canSend() {
-		return false, errors.New("会话结束或禁言期间取消发送")
+		return false, false, errors.New("会话结束或禁言期间取消发送")
 	}
 	id, err := s.Send(s.ctx, self, s.ID, content, target, media)
 	if err != nil {
@@ -666,7 +725,7 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 			s.Images.Discard(media)
 			s.photoProblem(err)
 		}
-		return true, err
+		return true, false, err
 	}
 	if len(media.Data) > 0 {
 		if media.Kind != "sticker" {
@@ -682,8 +741,8 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 	s.state.Spoke = time.Now()
 	m := messages.Message{ID: id, Name: s.Role.Name, User: strconv.FormatInt(self, 10), Content: content, Time: s.state.Spoke}
 	if err := s.remember(m); err != nil {
-		return true, err
+		return true, true, err
 	}
 	_, err = s.DB.Exec(`UPDATE nyabot_sessions SET last_speak_time=? WHERE id=?`, storage.Stamp(m.Time), s.ID)
-	return true, err
+	return true, true, err
 }

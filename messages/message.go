@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,15 +36,10 @@ func (p Picture) Kind() string {
 	return "图片"
 }
 
-// AddPicture 为图片生成唯一占位标记并登记，返回插入正文的标记。
-func (m *Message) AddPicture(data gjson.Result, quoted bool, source string) string {
+// AddPicture 为图片生成占位标记并登记，返回插入正文的标记。
+func (m *Message) AddPicture(data gjson.Result, quoted bool) string {
 	pic := Picture{URL: data.Get("url").Str, Unique: data.Get("file_unique").String(), Sticker: data.Get("sub_type").Int() == 1, Quoted: quoted}
-	for {
-		pic.Marker = "[" + pic.Kind() + "#" + uuid.NewString()[:8] + "]"
-		if !strings.Contains(source, pic.Marker) && !slices.ContainsFunc(m.Pictures, func(old Picture) bool { return old.Marker == pic.Marker }) {
-			break
-		}
-	}
+	pic.Marker = "[" + pic.Kind() + "#" + uuid.NewString()[:8] + "]"
 	m.Pictures = append(m.Pictures, pic)
 	return pic.Marker
 }
@@ -82,18 +76,12 @@ type Message struct {
 	ReplyID                                  string
 }
 
-// EnsureID 在缺少消息 ID 时按内容、时间、发送者生成稳定 UUID。
-// 与 Python message_final_id 一致，首次入队后即使内容被补写也沿用同一个 ID。
+// EnsureID 在缺少消息 ID 时生成随机 UUID。
 func (m *Message) EnsureID() {
 	if m.ID != "" {
 		return
 	}
-	stamp := strconv.FormatFloat(float64(m.Time.UnixMicro())/1e6, 'f', -1, 64)
-	if !strings.Contains(stamp, ".") {
-		stamp += ".0"
-	}
-	key := strings.Join([]string{strings.ToValidUTF8(m.Content, ""), stamp, m.User, strings.ToValidUTF8(m.Name, "")}, "_")
-	m.ID = uuid.NewSHA1(uuid.NameSpaceDNS, []byte(key)).String()
+	m.ID = uuid.NewString()
 }
 
 // PlatformID 返回可用于 OneBot 接口的原始数字消息 ID；本地生成 ID 和动作消息返回空串。
@@ -325,7 +313,7 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 			text = " @" + name + " "
 		case "image":
 			if text == "" {
-				text = m.AddPicture(data, false, event.Raw+original.Content)
+				text = m.AddPicture(data, false)
 				if data.Get("sub_type").Int() != 1 {
 					words.WriteString(text)
 				}

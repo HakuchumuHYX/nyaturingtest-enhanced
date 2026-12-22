@@ -70,7 +70,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
 	fields["feed"] = status.RecentFeed()
 	fields["silence_minutes"] = int(now.Sub(last.Time).Minutes())
-	threads, err := memory.OpenThreads(s.DB, s.ID, nil, false)
+	threads, err := memory.OpenThreads(s.DB, s.ID, nil, false, false)
 	if err != nil {
 		return err
 	}
@@ -150,8 +150,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 		return nil
 	}
 	replies := parseReplies([]gjson.Result{result}, nil, s.Settings.Image.Model != "")
-	s.dispatch(self, replies, history, nil, nil)
-	if !s.Snapshot().Spoke.After(state.Spoke) {
+	if !s.dispatch(self, replies, history, nil, nil) {
 		return nil
 	}
 	outcome = "sent"

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,12 +37,11 @@ func Backup(db *sql.DB, dir string) error {
 		}
 	}()
 	snapshot := filepath.Join(stage, "nyabot.sqlite")
-	source, err := filepath.Abs(filepath.Join(dir, "nyabot.sqlite"))
+	dsn, err := SQLiteDSN(filepath.Join(dir, "nyabot.sqlite"), "_pragma=busy_timeout(5000)")
 	if err != nil {
 		return err
 	}
-	uri := url.URL{Scheme: "file", Path: source}
-	snapDB, err := sql.Open("sqlite", uri.String()+"?_pragma=busy_timeout(5000)")
+	snapDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return err
 	}

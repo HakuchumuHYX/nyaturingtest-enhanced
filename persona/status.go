@@ -441,6 +441,23 @@ func (t *Timeline) Decide(ctx context.Context, preset string, role config.Preset
 	return t.Apply(ctx, preset, status, result, source)
 }
 
+type timelineSegment struct {
+	Start   string  `json:"start"`
+	Source  string  `json:"source"`
+	Doing   string  `json:"doing"`
+	Mode    string  `json:"mode"`
+	Sleep   bool    `json:"sleep"`
+	City    string  `json:"city"`
+	Lat     float64 `json:"lat"`
+	Lon     float64 `json:"lon"`
+	Feeling string  `json:"feeling,omitempty"`
+}
+
+type nightRecord struct {
+	Sleep string  `json:"sleep"`
+	Wake  *string `json:"wake"`
+}
+
 // Apply 校验并追加一段新状态，更新睡眠记录；若共享状态在模型请求期间已变化则放弃写入，离开状态切换时唤醒群会话。
 func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gjson.Result, source string) error {
 	wake := false
@@ -480,7 +497,8 @@ func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gj
 	start := now.Format("2006-01-02T15:04:05.000000")
 	segments := current.Timeline.Array()
 	nights := current.Nights.Array()
-	var timeline, nightRows []json.RawMessage
+	timeline := []json.RawMessage{}
+	nightRows := []json.RawMessage{}
 	for i, row := range segments {
 		if valid && current.DiaryUntil != "" && i < len(segments)-1 {
 			stamp := moment(row.Get("start").Str)
@@ -500,11 +518,18 @@ func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gj
 		minutes = 10
 		t.Client.Store.Warningf("状态无效，10 分钟后重新安排")
 	} else {
-		segment := map[string]any{"start": start, "source": source, "doing": prompts.Prefix(doing, 40), "mode": mode,
-			"sleep": sleep, "city": city,
-			"lat": lat, "lon": lon}
+		segment := timelineSegment{
+			Start:  start,
+			Source: source,
+			Doing:  prompts.Prefix(doing, 40),
+			Mode:   mode,
+			Sleep:  sleep,
+			City:   city,
+			Lat:    lat,
+			Lon:    lon,
+		}
 		if feeling := strings.TrimSpace(data.Get("feeling").Str); feeling != "" {
-			segment["feeling"] = prompts.Prefix(feeling, 20)
+			segment.Feeling = prompts.Prefix(feeling, 20)
 		}
 		encoded, err := json.Marshal(segment)
 		if err != nil {
@@ -513,21 +538,32 @@ func (t *Timeline) Apply(ctx context.Context, preset string, old Status, data gj
 		timeline = append(timeline, encoded)
 		asleep := len(nights) > 0 && nights[len(nights)-1].Get("wake").Str == ""
 		if sleep && !asleep {
-			nightRows = append(nightRows, json.RawMessage(fmt.Sprintf(`{"sleep":%q,"wake":null}`, start)))
+			encodedNight, err := json.Marshal(nightRecord{Sleep: start})
+			if err != nil {
+				return err
+			}
+			nightRows = append(nightRows, encodedNight)
 		} else if !sleep && asleep && source != "called" {
 			wake := start
 			if current.Current().Get("source").Str == "called" {
 				wake = current.Current().Get("start").Str
 			}
-			nightRows[len(nights)-1] = json.RawMessage(fmt.Sprintf(`{"sleep":%q,"wake":%q}`, nights[len(nights)-1].Get("sleep").Str, wake))
+			encodedNight, err := json.Marshal(nightRecord{
+				Sleep: nights[len(nights)-1].Get("sleep").Str,
+				Wake:  &wake,
+			})
+			if err != nil {
+				return err
+			}
+			nightRows[len(nights)-1] = encodedNight
 		}
 	}
 	until := now.Add(time.Duration(max(10, min(720, minutes))) * time.Minute)
-	lines, err := json.Marshal(append([]json.RawMessage{}, timeline...))
+	lines, err := json.Marshal(timeline)
 	if err != nil {
 		return err
 	}
-	nightData, err := json.Marshal(append([]json.RawMessage{}, nightRows[max(0, len(nightRows)-7):]...))
+	nightData, err := json.Marshal(nightRows[max(0, len(nightRows)-7):])
 	if err != nil {
 		return err
 	}

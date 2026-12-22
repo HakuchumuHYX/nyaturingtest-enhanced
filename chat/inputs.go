@@ -3,11 +3,9 @@ package chat
 import (
 	"cmp"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -67,9 +65,6 @@ func (s *Session) refreshGroupInfo() string {
 	if self == 0 {
 		return info
 	}
-	s.mu.Lock()
-	s.groupInfoAt = time.Now()
-	s.mu.Unlock()
 	gid, err := s.groupID()
 	if err != nil {
 		s.Store.Warningf("%v", err)
@@ -78,19 +73,22 @@ func (s *Session) refreshGroupInfo() string {
 	data, err := s.Action(s.ctx, self, "get_group_info", map[string]any{"group_id": gid, "no_cache": true})
 	if err != nil {
 		s.Store.Warningf("%v", err)
-		info = ""
-	} else {
-		count := func(key string) string {
-			value := data.Get(key)
-			if value.Value() == nil {
-				return "None"
-			}
-			return value.String()
-		}
-		info = fmt.Sprintf("群名 %s；现在 %s 人，上限 %s", data.Get("group_name").Str, count("member_count"), count("max_member_count"))
+		s.mu.Lock()
+		s.groupInfo = ""
+		s.mu.Unlock()
+		return ""
 	}
+	count := func(key string) string {
+		value := data.Get(key)
+		if value.Value() == nil {
+			return "未知"
+		}
+		return value.String()
+	}
+	info = fmt.Sprintf("群名 %s；现在 %s 人，上限 %s", data.Get("group_name").Str, count("member_count"), count("max_member_count"))
 	s.mu.Lock()
 	s.groupInfo = info
+	s.groupInfoAt = time.Now()
 	s.mu.Unlock()
 	return info
 }
@@ -104,7 +102,7 @@ func groupHeat(history []messages.Message, bot string, now time.Time) string {
 	own, others, turns := 0, 0, 0
 	speaking := false
 	for _, m := range history {
-		if !m.Time.After(now.Add(-15 * time.Minute)) {
+		if m.Action() || !m.Time.After(now.Add(-15*time.Minute)) {
 			continue
 		}
 		if m.Name != bot {
@@ -188,13 +186,10 @@ func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
 				days = new(int(calendarDay(now).Sub(calendarDay(t)).Hours() / 24))
 			}
 		}
-		if affinity < 0 {
-			t, err := storage.ParseTime(updated)
-			if err != nil {
-				s.Store.Warningf("%v", err)
-			} else {
-				affinity = SettledAffinity(affinity, t, now)
-			}
+		if settled, err := settleAffinity(affinity, updated, now); err != nil {
+			s.Store.Warningf("%v", err)
+		} else {
+			affinity = settled
 		}
 		result = append(result, profile{User: m.User, Name: names[m.User], Summary: summary, Affinity: new(int(math.RoundToEven(affinity))), Days: days})
 	}
@@ -229,6 +224,11 @@ func recentMessages(previous []messages.Message) []promptMessage {
 }
 
 func (s *Session) inputs(state storage.State, previous, unread []messages.Message, now time.Time) map[string]any {
+	fields, _ := s.buildInputs(state, previous, unread, now)
+	return fields
+}
+
+func (s *Session) buildInputs(state storage.State, previous, unread []messages.Message, now time.Time) (map[string]any, []profile) {
 	knowledge := []string{}
 	for _, line := range s.Role.Knowledges {
 		if strings.TrimSpace(line) != "" {
@@ -252,28 +252,19 @@ func (s *Session) inputs(state storage.State, previous, unread []messages.Messag
 			replies = append(replies, m.Content)
 		}
 	}
-	// 保留 VAD 的轴顺序和浮点小数位，避免改变动态输入文本。
 	m := settle(state, now)
-	var axes [3]json.Number
-	for i, value := range m {
-		text := strings.TrimSuffix(strconv.FormatFloat(value, 'f', 2, 64), "0")
-		axes[i] = json.Number(text)
-	}
-	emotion := struct {
-		Valence   json.Number `json:"valence"`
-		Arousal   json.Number `json:"arousal"`
-		Dominance json.Number `json:"dominance"`
-	}{axes[0], axes[1], axes[2]}
+	emotion := Emotion{Valence: round2(m[0]), Arousal: round2(m[1]), Dominance: round2(m[2])}
+	profiles := s.profiles(unread, now)
 	return map[string]any{
 		"bot_name": s.Role.Name, "appearance": s.Role.Appearance, "profile": s.Role.Profile,
 		"bottom_lines": s.Role.BottomLines, "self_life": state.Life, "self_in_group": state.Layer,
 		"presets": knowledge, "group_notes": state.Notes, "group_info": s.refreshGroupInfo(),
-		"related_profiles": s.profiles(unread, now), "search_result": []string{}, "threads": []string{},
+		"related_profiles": profiles, "search_result": []string{}, "threads": []string{},
 		"summary": prompts.Limit(state.Summary, 1200), "missed": []string{}, "recent_msgs": recent,
 		"new_msgs": newMsgs, "new_msg_speakers": speakers, "time_info": prompts.TimeInfo(now),
 		"emotion":           emotion,
 		"group_heat":        groupHeat(history, s.Role.Name, now),
 		"my_recent_replies": replies[max(0, len(replies)-6):], "focus": nil, "recalled_history": "无",
 		"diary": []string{}, "plan": "", "web_results": []string{}, "feed": []string{}, "today": []string{}, "now": "", "weather": "",
-	}
+	}, profiles
 }

@@ -91,10 +91,12 @@ func Load() (*Settings, error) {
 	if err = json.Unmarshal(data, s); err != nil {
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
+	for _, e := range []*Endpoint{&s.Chat, &s.Feedback, &s.Background, &s.Embedding, &s.Rerank.Endpoint, &s.Search, &s.Image.Endpoint} {
+		e.URL = strings.TrimRight(strings.TrimSpace(e.URL), "/")
+	}
 	for name, e := range map[string]*Endpoint{"chat": &s.Chat, "feedback": &s.Feedback, "background": &s.Background} {
 		e.Key = strings.TrimSpace(e.Key)
 		e.Model = strings.TrimSpace(e.Model)
-		e.URL = strings.TrimSpace(e.URL)
 		if e.Key == "" || e.URL == "" || e.Model == "" || e.Timeout <= 0 || e.MaxTokens <= 0 {
 			return nil, fmt.Errorf("%s 的 api_key、base_url、model、timeout 或 max_tokens 无效", name)
 		}
@@ -102,17 +104,14 @@ func Load() (*Settings, error) {
 	if int64(s.Background.ContextTokens) <= s.Background.MaxTokens {
 		return nil, fmt.Errorf("background.context_tokens 必须大于 max_tokens")
 	}
-	s.Embedding.URL = strings.TrimSpace(s.Embedding.URL)
 	s.Embedding.Key = strings.TrimSpace(s.Embedding.Key)
 	if (s.Embedding.Key != "" || s.Embedding.URL != "") && s.Embedding.Timeout <= 0 {
 		return nil, fmt.Errorf("embedding.timeout 必须大于 0")
 	}
-	s.Rerank.URL = strings.TrimRight(strings.TrimSpace(s.Rerank.URL), "/")
 	s.Rerank.Key = strings.TrimSpace(s.Rerank.Key)
 	if (s.Rerank.Key != "" || s.Rerank.URL != "") && s.Rerank.Timeout <= 0 {
 		return nil, fmt.Errorf("rerank.timeout 必须大于 0")
 	}
-	s.Search.URL = strings.TrimSpace(s.Search.URL)
 	s.Search.Key = strings.TrimSpace(s.Search.Key)
 	if s.Search.URL == "" {
 		return nil, fmt.Errorf("web_search.base_url 不能为空")

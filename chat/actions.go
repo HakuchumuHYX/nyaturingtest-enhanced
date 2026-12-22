@@ -171,7 +171,7 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 			text = stored.Content
 		}
 		if kind == "image" && text == "" {
-			text = result.AddPicture(data, true, content.Raw)
+			text = result.AddPicture(data, true)
 		}
 		result.Content += text
 	}
@@ -301,7 +301,8 @@ func (s *Session) resolveActions(self int64, batch []messages.Message, feedback 
 	if i := messageIndex(feedback.Get("react.index"), batch); i >= 0 {
 		m := batch[i]
 		name := strings.TrimPrefix(strings.Trim(feedback.Get("react.emoji").Str, "[]/ "), "表情:")
-		name = strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "️", "")
+		// 去掉 emoji 变体选择符 U+FE0F，便于匹配 faceIDs。
+		name = strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "\ufe0f", "")
 		s.faces.Lock()
 		emoji := s.faceIDs[name]
 		canonical := cmp.Or(s.faceNames[emoji], name)

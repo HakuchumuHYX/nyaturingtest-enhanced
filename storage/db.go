@@ -24,17 +24,27 @@ const Layout = "2006-01-02 15:04:05.000000"
 // Stamp 把时间转换为本地时区的数据库时间字符串。
 func Stamp(t time.Time) string { return t.Local().Format(Layout) }
 
+// SQLiteDSN 把本地文件路径转换为带查询参数的 SQLite file: URI。
+func SQLiteDSN(path, query string) (string, error) {
+	file, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	uri := url.URL{Scheme: "file", Path: file, RawQuery: query}
+	return uri.String(), nil
+}
+
 // Open 打开或创建数据目录下的 nyabot.sqlite，应用 WAL 和外键配置并执行内嵌建表脚本。
 func Open(dir string) (*sql.DB, error) {
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return nil, err
 	}
-	file, err := filepath.Abs(filepath.Join(dir, "nyabot.sqlite"))
+	file := filepath.Join(dir, "nyabot.sqlite")
+	dsn, err := SQLiteDSN(file, "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
 	if err != nil {
 		return nil, err
 	}
-	uri := url.URL{Scheme: "file", Path: file}
-	db, err := sql.Open("sqlite", uri.String()+"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)")
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}

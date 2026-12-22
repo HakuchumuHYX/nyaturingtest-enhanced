@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -24,6 +23,7 @@ import (
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
+	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 	"autochat/plugins/nyaturingtest/webconsole"
 )
@@ -45,22 +45,35 @@ func (c *Client) failure(kind string, cause error) error {
 	return failure
 }
 
+// Status 描述模型端点的当前状态与最近错误，供 WebConsole 展示。
+type Status struct {
+	Name                    string `json:"name"`
+	Model                   string `json:"model"`
+	LastErrorMessage        string `json:"last_error_message"`
+	LastErrorType           string `json:"last_error_type"`
+	CircuitRemainingSeconds int64  `json:"circuit_remaining_seconds"`
+}
+
 // Status 返回端点、最近失败信息和剩余熔断时间，供 WebConsole 展示。
-func (c *Client) Status() map[string]any {
+func (c *Client) Status() Status {
 	var kind, msg string
 	if failure := c.last.Load(); failure != nil {
 		kind = failure.Kind
-		text := []rune(failure.Err.Error())
-		msg = string(text[:min(len(text), 300)])
+		msg = prompts.Prefix(failure.Err.Error(), 300)
 	}
-	return map[string]any{"name": c.name, "model": c.endpoint.Model, "last_error_message": msg,
-		"last_error_type": kind, "circuit_remaining_seconds": max(0, c.resume.Load()-time.Now().UnixMilli()) / 1000}
+	return Status{
+		Name:                    c.name,
+		Model:                   c.endpoint.Model,
+		LastErrorMessage:        msg,
+		LastErrorType:           kind,
+		CircuitRemainingSeconds: max(0, c.resume.Load()-time.Now().UnixMilli()) / 1000,
+	}
 }
 
 // New 创建端点客户端；SDK 自动重试关闭，由调用层统一处理重试与失败分类。
 func New(db *sql.DB, httpClient *http.Client, name string, e config.Endpoint) *Client {
 	sdk := openai.NewClient(
-		option.WithBaseURL(strings.TrimRight(e.URL, "/")+"/"),
+		option.WithBaseURL(e.URL+"/"),
 		option.WithAPIKey(e.Key),
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0),
@@ -72,44 +85,19 @@ var thinkBlock = regexp.MustCompile(`(?s)<think>.*?</think>`)
 var codeBlock = regexp.MustCompile("(?s)```(?:json)?\\s*(.*?)\\s*```")
 var strictFence = regexp.MustCompile("(?si)^```(?:json)?\\s*(.*)\\s*```$")
 
-// Python 修复库保留未加引号的 None 文本，Go 库会将其转成 null。跳过字符串内的同名词。
-var repairTokens = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?i:\bnone\b)`)
-
-func decodeObject(text string) (gjson.Result, error) {
-	// json.loads 对重名字段取最后一项，gjson.Get 默认取第一项。
-	var object map[string]any
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	if err := decoder.Decode(&object); err != nil {
-		return gjson.Result{}, err
-	}
-	if object == nil {
-		return gjson.Result{}, errors.New("未找到 JSON 对象")
-	}
-	normalized, err := json.Marshal(object)
-	if err != nil {
-		return gjson.Result{}, err
-	}
-	return gjson.ParseBytes(normalized), nil
-}
-
 func parseStrict(text string) (gjson.Result, error) {
 	text = strings.TrimSpace(thinkBlock.ReplaceAllString(text, ""))
 	if match := strictFence.FindStringSubmatch(text); match != nil {
 		text = strings.TrimSpace(match[1])
 	}
-	if !gjson.Valid(text) || !gjson.Parse(text).IsObject() {
+	if !gjson.Valid(text) {
 		return gjson.Result{}, errors.New("群层输出不是完整 JSON 对象")
 	}
-	return decodeObject(text)
-}
-
-func contentPreview(text string, limit int) string {
-	runes := []rune(strings.TrimSpace(text))
-	if len(runes) <= limit {
-		return string(runes)
+	parsed := gjson.Parse(text)
+	if !parsed.IsObject() {
+		return gjson.Result{}, errors.New("群层输出不是完整 JSON 对象")
 	}
-	return string(runes[:limit]) + "..."
+	return parsed, nil
 }
 
 func parse(text string) (gjson.Result, error) {
@@ -123,28 +111,26 @@ func parse(text string) (gjson.Result, error) {
 	}
 	text = text[start : end+1]
 	if !gjson.Valid(text) {
-		text = repairTokens.ReplaceAllStringFunc(text, func(token string) string {
-			if strings.EqualFold(token, "none") {
-				return strconv.Quote(token)
-			}
-			return token
-		})
 		repaired, err := jsonrepair.RepairJSON(text)
 		if err != nil {
 			return gjson.Result{}, err
 		}
 		text = repaired
+		if !gjson.Valid(text) {
+			return gjson.Result{}, errors.New("修复后仍不是合法 JSON")
+		}
 	}
-	return decodeObject(text)
+	parsed := gjson.Parse(text)
+	if !parsed.IsObject() {
+		return gjson.Result{}, errors.New("未找到 JSON 对象")
+	}
+	return parsed, nil
 }
 
-// Score 把模型输出的布尔值或数字解析为 0～1 分数，无效值返回 fallback。
+// Score 把模型输出的数字解析为 0～1 分数，拒绝布尔值，无效值返回 fallback。
 func Score(raw gjson.Result, fallback float64) float64 {
-	if raw.Type == gjson.True {
-		return 1
-	}
-	if raw.Type == gjson.False {
-		return 0
+	if raw.Type == gjson.True || raw.Type == gjson.False {
+		return fallback
 	}
 	value, err := strconv.ParseFloat(strings.TrimSpace(raw.String()), 64)
 	if err != nil || math.IsNaN(value) {
@@ -273,7 +259,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
 				parsed, parseErr := parseStrict(choice.Message.Content)
 				if parseErr != nil {
-					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(choice.Message.Content)).Str("preview", contentPreview(choice.Message.Content, 200)).Err(parseErr).Msg("daily_invalid_json")
+					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(choice.Message.Content)).Str("preview", prompts.Limit(strings.TrimSpace(choice.Message.Content), 200)).Err(parseErr).Msg("daily_invalid_json")
 					return result, c.failure("invalid_json", parseErr)
 				}
 				return parsed, nil

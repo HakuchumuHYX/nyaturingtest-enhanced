@@ -22,7 +22,7 @@ var Kinds = map[string]string{
 	"recommend": "ta安利给你的", "group": "群里约好的",
 }
 
-// ThreadItem 是一条待跟进事项在提示词和接口里使用的表示。
+// ThreadItem 是一条待跟进事项在提示词里使用的表示。
 type ThreadItem struct {
 	Ref     string `json:"ref"`
 	Who     string `json:"who"`
@@ -40,12 +40,15 @@ type Threads struct {
 	ids   map[string]string
 }
 
-// OpenThreads 读取群内尚未过期的事项；未传 batch 时按全群查询，all 为真时包含尚未到期提醒的事项。
-func OpenThreads(db *sql.DB, group string, batch []messages.Message, all bool) (Threads, error) {
+// OpenThreads 读取群内尚未过期的事项；filterByBatch 为真时仅保留 batch 中的用户和全群事项，为假时查询全群；all 为真时包含尚未到期提醒的事项。
+func OpenThreads(db *sql.DB, group string, batch []messages.Message, filterByBatch, all bool) (Threads, error) {
 	out := Threads{Items: []ThreadItem{}, ids: map[string]string{}}
-	users := map[string]bool{"": true}
-	for _, m := range batch {
-		users[m.User] = true
+	var users map[string]bool
+	if filterByBatch {
+		users = map[string]bool{"": true}
+		for _, m := range batch {
+			users[m.User] = true
+		}
 	}
 	now := storage.Stamp(time.Now())
 	rows, err := db.Query(`SELECT id,kind,user_id,user_name,content,coalesce(due,''),substr(created_at,1,10)
@@ -59,7 +62,7 @@ func OpenThreads(db *sql.DB, group string, batch []messages.Message, all bool) (
 		if err := rows.Scan(&id, &kind, &user, &name, &text, &due, &said); err != nil {
 			return out, err
 		}
-		if batch != nil && !users[user] {
+		if filterByBatch && !users[user] {
 			continue
 		}
 		ref := fmt.Sprintf("t%d", len(out.Items)+1)

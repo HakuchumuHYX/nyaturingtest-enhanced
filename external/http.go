@@ -41,9 +41,12 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
 		return gjson.Result{}, webconsole.HTTPError(res.StatusCode, string(raw))
 	}
-	var raw json.RawMessage
-	if err := json.NewDecoder(res.Body).Decode(&raw); err != nil {
+	raw, err := io.ReadAll(res.Body)
+	if err != nil {
 		return gjson.Result{}, err
+	}
+	if !gjson.ValidBytes(raw) {
+		return gjson.Result{}, fmt.Errorf("响应不是合法 JSON")
 	}
 	return gjson.ParseBytes(raw), nil
 }
@@ -52,7 +55,7 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 func Search(ctx context.Context, store *webconsole.Store, group string, client *http.Client, e config.Endpoint, query, question string) (results []string, err error) {
 	start := time.Now()
 	defer func() { store.Call("web_search", "search", group, start, err) }()
-	e.URL = strings.TrimRight(e.URL, "/") + "/search"
+	e.URL += "/search"
 	body := map[string]any{"query": prompts.Prefix(query, 128), "count": 5}
 	if question != "" {
 		body["ori_question"] = prompts.Prefix(question, 128)

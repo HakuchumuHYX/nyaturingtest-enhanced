@@ -88,14 +88,18 @@ func writeAtomic(path string, data []byte) error {
 	return os.Rename(f.Name(), path)
 }
 
+func dataURL(mime string, data []byte) string {
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
 // Fetch 下载调用方指定的图片地址，不做群消息图片的缓存与重试。
 // 头像使用调用方的超时，只有群消息图片需要 QQ 缓存与重试。
 func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
-	data, _, err := l.download(ctx, url, false)
+	data, _, err := l.download(ctx, url)
 	return data, err
 }
 
-func (l *Library) download(ctx context.Context, url string, group bool) ([]byte, string, error) {
+func (l *Library) download(ctx context.Context, url string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, "[无效图片]", err
@@ -111,14 +115,6 @@ func (l *Library) download(ctx context.Context, url string, group bool) ([]byte,
 			reason = "[图片下载失败]"
 		}
 		return nil, reason, fmt.Errorf("取图 HTTP %d", res.StatusCode)
-	}
-	if group {
-		mime, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";")
-		switch strings.ToLower(strings.TrimSpace(mime)) {
-		case "", "image/jpeg", "image/png", "image/gif", "image/webp":
-		default:
-			return nil, "[图片类型不支持]", fmt.Errorf("不支持的图片类型 %q", mime)
-		}
 	}
 	if res.ContentLength > maxBytes {
 		return nil, "[图片过大]", errors.New("图片超过 16 MiB")
@@ -153,7 +149,7 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 	}
 	for attempt := 1; ; attempt++ {
 		deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
-		data, reason, err := l.download(deadline, url, true)
+		data, reason, err := l.download(deadline, url)
 		cancel()
 		if err == nil {
 			if key != "" {
@@ -241,19 +237,19 @@ func Prepare(data []byte) (llm.Image, string, error) {
 	}
 	img = imaging.Fit(img, 1280, 1280, imaging.Lanczos)
 	var payload []byte
-	mime := "jpeg"
+	mime := "image/jpeg"
 	if ext == "png" {
 		var out bytes.Buffer
 		err = png.Encode(&out, img)
 		payload = out.Bytes()
-		mime = "png"
+		mime = "image/png"
 	} else {
 		payload, err = jpegBytes(img, 90)
 	}
 	if err != nil {
 		return llm.Image{}, "", err
 	}
-	return llm.Image{URL: "data:image/" + mime + ";base64," + base64.StdEncoding.EncodeToString(payload)}, ext, nil
+	return llm.Image{URL: dataURL(mime, payload)}, ext, nil
 }
 
 // animationFrames 在全帧解码前扫描容器头部统计帧数，不解码像素；无法识别时返回 ok=false。
@@ -546,7 +542,7 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 		if grid, err := stickerGrid(data, ext); err != nil {
 			log.Warn().Err(err).Msg("表情包拼图失败，使用首帧")
 		} else if len(grid) > 0 {
-			input.URL = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(grid)
+			input.URL = dataURL("image/jpeg", grid)
 		}
 	}
 	result, err := l.Model.Generate(ctx, group, prompts.JsonSystemPrompt, prompt, input)
@@ -559,14 +555,12 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 		caption = cleanCaption(result.Get("reaction").Str)
 		subject := cleanCaption(result.Get("subject").Str)
 		var tags []string
-		if result.Get("tags").IsArray() {
-			for _, tag := range result.Get("tags").Array() {
-				if prompts.StickerTag(tag.Str) && !slices.Contains(tags, tag.Str) {
-					tags = append(tags, tag.Str)
-				}
-				if len(tags) == 3 {
-					break
-				}
+		for _, tag := range result.Get("tags").Array() {
+			if prompts.StickerTag(tag.Str) && !slices.Contains(tags, tag.Str) {
+				tags = append(tags, tag.Str)
+			}
+			if len(tags) == 3 {
+				break
 			}
 		}
 		if caption != "" && result.Get("keep").Type == gjson.True && len(tags) > 0 {

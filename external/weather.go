@@ -2,8 +2,8 @@ package external
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"strconv"
@@ -67,9 +67,13 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 			store.Warningf("天气服务 HTTP %d", resp.StatusCode)
 			return ""
 		}
-		var raw json.RawMessage
-		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
 			store.Warningf("天气服务请求失败: %v", err)
+			return ""
+		}
+		if !gjson.ValidBytes(raw) {
+			store.Warningf("天气服务响应不是合法 JSON")
 			return ""
 		}
 		data = gjson.ParseBytes(raw)

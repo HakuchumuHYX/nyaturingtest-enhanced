@@ -265,16 +265,16 @@ func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user 
 		seen := map[string]bool{}
 		count := 0
 		for _, v := range result.Get("impressions").Array() {
-			content := strings.TrimSpace(v.String())
-			if content == "" {
+			if v.Type != gjson.String {
+				continue
+			}
+			content := strings.TrimSpace(v.Str)
+			if content == "" || seen[content] {
 				continue
 			}
 			count++
 			if count > 5 {
 				break
-			}
-			if seen[content] {
-				continue
 			}
 			seen[content] = true
 			items = append(items, candidate{record: record{
@@ -283,7 +283,7 @@ func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user 
 			}})
 		}
 	}
-	err = index.Save(ctx, items, nil, func(tx *sql.Tx) error {
+	err = index.save(ctx, items, nil, func(tx *sql.Tx) error {
 		if user == "" {
 			_, err := tx.ExecContext(ctx, `UPDATE nyabot_sessions SET group_notes=?,notes_summarized_until=? WHERE id=?`, text, until, index.Group)
 			return err
@@ -310,7 +310,7 @@ func PhotoText(caption, created string) (string, error) {
 	return fmt.Sprintf("%d 年 %d 月，%s拍的。%s", day.Year(), day.Month(), season, caption), nil
 }
 
-// Fill 为记忆、表情包和照片补齐缺失或模型已变更的向量，并累计补算的记忆条数。
+// Fill 为 nyabot_memories 补算空向量，为 nyabot_stickers 和 nyabot_photos 补算空向量及模型已变更的向量，并累计补算的记忆条数。
 func (index *Index) Fill(ctx context.Context, filled *int) error {
 	var failures []error
 	for _, table := range []string{"nyabot_memories", "nyabot_stickers", "nyabot_photos"} {

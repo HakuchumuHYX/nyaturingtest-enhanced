@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/6tail/lunar-go/HolidayUtil"
 )
@@ -63,11 +62,18 @@ func Dynamic(text string, keys []string, fields map[string]any, args map[string]
 }
 
 // Prefix 按字符数截断文本，不加省略号。
-func Prefix(text string, limit int) string {
-	if utf8.RuneCountInString(text) <= limit {
-		return text
+func Prefix(s string, limit int) string {
+	if limit <= 0 {
+		return ""
 	}
-	return string([]rune(text)[:limit])
+	count := 0
+	for i := range s {
+		if count == limit {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 var stickerTags = strings.Split(StickerTags, "、")
@@ -77,15 +83,23 @@ func StickerTag(tag string) bool {
 	return slices.Contains(stickerTags, tag)
 }
 
-// Limit 把文本限制在 n 个字符内，超长时截断并追加省略号。
-func Limit(s string, n int) string {
-	if n <= 0 {
+// Limit 把文本限制在 limit 个字符内，超长时截断并追加省略号。
+func Limit(s string, limit int) string {
+	if limit <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= n {
-		return s
+	count := 0
+	cut := -1
+	for i := range s {
+		if count == limit-1 {
+			cut = i
+		}
+		if count == limit {
+			return strings.TrimRightFunc(s[:cut], unicode.IsSpace) + "…"
+		}
+		count++
 	}
-	return strings.TrimRightFunc(string([]rune(s)[:n-1]), unicode.IsSpace) + "…"
+	return s
 }
 
 // TimeInfo 生成带日期、星期、时段和节假日/工作日说明的时间文本。

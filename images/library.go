@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -24,7 +23,7 @@ import (
 type choice struct {
 	Media
 	Ext, Last, Created, Model, Text string
-	Score                           float32
+	Score                           float64
 	Vector                          []byte
 }
 
@@ -172,13 +171,13 @@ func (l *Library) mediaVector(ctx context.Context, text string) ([]byte, string)
 }
 
 func (l *Library) selectMedia(ctx context.Context, filter string, queries []string, sticker bool) ([]choice, error) {
-	sql := `SELECT id,digest,kind,caption,'','jpg',substr(created_at,1,10),substr(last_sent_at,1,10),embedding,embedding_model
+	query := `SELECT id,digest,kind,caption,'','jpg',substr(created_at,1,10),substr(last_sent_at,1,10),embedding,embedding_model
 		FROM nyabot_photos WHERE preset=? ORDER BY last_sent_at DESC`
 	if sticker {
-		sql = `SELECT 0,digest,'sticker',reaction,subject,ext,'',coalesce(last_sent_at,''),embedding,embedding_model FROM nyabot_stickers
+		query = `SELECT 0,digest,'sticker',reaction,subject,ext,'',coalesce(last_sent_at,''),embedding,embedding_model FROM nyabot_stickers
 			WHERE blocked=0 AND EXISTS(SELECT 1 FROM json_each(tags) WHERE value=?) ORDER BY last_sent_at`
 	}
-	rows, err := l.DB.Query(sql, filter)
+	rows, err := l.DB.Query(query, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -249,17 +248,14 @@ func (l *Library) selectMedia(ctx context.Context, filter string, queries []stri
 	}
 	valid := make([]choice, 0, len(scored))
 	for _, item := range scored {
-		item.Score = -math.MaxFloat32
+		item.Score = -math.MaxFloat64
 		bad := false
 		for _, v := range vectors {
-			if len(item.Vector) != 4*len(v) {
+			score, ok := memory.DotBlob(v, item.Vector)
+			if !ok {
 				log.Warn().Str("digest", item.Digest).Int("bytes", len(item.Vector)).Int("want", 4*len(v)).Msg("跳过维度不符的图片向量")
 				bad = true
 				break
-			}
-			var score float32
-			for j, x := range v {
-				score += x * math.Float32frombits(binary.LittleEndian.Uint32(item.Vector[4*j:]))
 			}
 			item.Score = max(item.Score, score)
 		}

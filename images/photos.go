@@ -86,12 +86,11 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 	url := strings.TrimRight(e.URL, "/")
 	var buf bytes.Buffer
 	contentType := "application/json"
-	encoded := base64.StdEncoding.EncodeToString(portrait)
 	if e.Provider == "google" {
 		url += "/models/" + e.Model + ":generateContent"
 		parts := []map[string]any{{"text": prompt}}
 		if len(portrait) > 0 {
-			parts = append(parts, map[string]any{"inline_data": map[string]string{"mime_type": "image/jpeg", "data": encoded}})
+			parts = append(parts, map[string]any{"inline_data": map[string]string{"mime_type": "image/jpeg", "data": base64.StdEncoding.EncodeToString(portrait)}})
 		}
 		options := map[string]any{"responseModalities": []string{"TEXT", "IMAGE"}}
 		maps.Copy(options, e.Extra)
@@ -150,7 +149,7 @@ func (l *Library) generate(ctx context.Context, group, prompt string, portrait [
 		} else {
 			url += "/images/generations"
 			if len(portrait) > 0 {
-				body["image"] = "data:image/jpeg;base64," + encoded
+				body["image"] = dataURL("image/jpeg", portrait)
 			}
 			if err := json.NewEncoder(&buf).Encode(body); err != nil {
 				return nil, err
@@ -272,7 +271,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 		}
 		parts = append(parts, line, prompts.PhotoSelfieCamera, prompts.PhotoClean)
 		reference = "自拍，附图是她的参考图"
-		images = append(images, llm.Image{Label: "她的参考图", URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(portrait)})
+		images = append(images, llm.Image{Label: "她的参考图", URL: dataURL("image/jpeg", portrait)})
 	} else if kind != "scene" {
 		return Media{}, errors.New("照片类型无效")
 	}
@@ -298,7 +297,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 		return Media{}, err
 	}
 	digest := fmt.Sprintf("%x", sha1.Sum(jpeg))
-	input := llm.Image{Label: "她自己拍的这张", URL: "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(jpeg)}
+	input := llm.Image{Label: "她自己拍的这张", URL: dataURL("image/jpeg", jpeg)}
 	caption, _, err := l.Describe(ctx, group, Picture{jpeg, input, "jpg", digest}, false)
 	if err != nil {
 		l.Model.Store.Warningf("照片描述失败，使用拍摄需求: %v", err)
@@ -322,7 +321,7 @@ func (l *Library) OldPhoto(ctx context.Context, preset string, m Media) (Media, 
 	return m, err
 }
 
-// Discard 清理尚未发送的新照片文件或临时记录。
+// Discard 清理未发送照片写入的描述缓存（新照片本身在 Sent 时才落盘和入库）。
 func (l *Library) Discard(m Media) {
 	if m.Taken.IsZero() {
 		return

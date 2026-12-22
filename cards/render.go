@@ -50,6 +50,10 @@ func (u Usage) total() int64 { return u.Input + u.Output }
 
 var escape = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&#x27;").Replace
 
+func dataURL(mime string, data []byte) string {
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
 func amount(n int64) (string, string) {
 	switch {
 	case n >= 1e9:
@@ -167,7 +171,7 @@ func (p Impression) Fields(now time.Time, avatar []byte) map[string]string {
 	}
 	if len(avatar) > 0 {
 		fields["page_class"] = "has-photo"
-		fields["photo"] = `<div class="photo"><img src="data:` + http.DetectContentType(avatar) + `;base64,` + base64.StdEncoding.EncodeToString(avatar) + `" alt=""></div>`
+		fields["photo"] = `<div class="photo"><img src="` + dataURL(http.DetectContentType(avatar), avatar) + `" alt=""></div>`
 	}
 	status := fmt.Sprintf("<span>%s（%d）</span>", escape(p.Relation), p.Affinity)
 	if !p.First.IsZero() {
@@ -248,7 +252,11 @@ func Notes(name, text string, updated time.Time) (map[string]string, error) {
 		case s.title == "称呼与梗":
 			b.WriteString(`<dl class="terms">`)
 			for _, line := range s.lines {
-				term, meaning, _ := strings.Cut(strings.ReplaceAll(line, ":", "："), "：")
+				term, meaning := line, ""
+				if i := strings.IndexAny(line, "：:"); i >= 0 {
+					_, size := utf8.DecodeRuneInString(line[i:])
+					term, meaning = line[:i], line[i+size:]
+				}
 				b.WriteString("<dt>")
 				for _, alias := range aliases.FindAllString(strings.TrimSpace(term), -1) {
 					fmt.Fprintf(&b, "<span>%s</span>", escape(alias))
@@ -278,7 +286,7 @@ type section struct {
 func (s section) empty() bool { return len(s.lines) == 1 && s.lines[0] == "暂无" }
 func sections(text string) []section {
 	var result []section
-	for _, raw := range strings.Split(text, "\n") {
+	for raw := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" {
 			continue
@@ -357,7 +365,7 @@ func personaText(text string, group bool) string {
 		if group && title == "说过的话、答应的事" && !s.empty() {
 			var items []string
 			for _, line := range s.lines {
-				for _, item := range strings.Split(datedBreak.ReplaceAllString(line, "$1\n$2"), "\n") {
+				for item := range strings.SplitSeq(datedBreak.ReplaceAllString(line, "$1\n$2"), "\n") {
 					if item = strings.TrimSpace(item); item != "" {
 						items = append(items, item)
 					}
@@ -548,9 +556,10 @@ func Status(name string, group GroupView, segments []gjson.Result, until time.Ti
 		if current {
 			class += " is-now"
 			focus := modes[mode]
-			if mode == "away" {
+			switch mode {
+			case "away":
 				focus = "放下手机了"
-			} else if mode == "sleep" {
+			case "sleep":
 				focus = "在睡觉"
 			}
 			if calls > 0 {
@@ -567,7 +576,8 @@ func Status(name string, group GroupView, segments []gjson.Result, until time.Ti
 		if i > 0 && city != prevCity {
 			fmt.Fprintf(&b, `<span class="city">到%s</span>`, escape(city))
 		}
-		b.WriteString(activity + "</p></li>")
+		b.WriteString(activity)
+		b.WriteString("</p></li>")
 		prevMode, prevCity = mode, city
 	}
 	fields["today"] = `<section class="today">
@@ -681,7 +691,7 @@ func Wallpaper(path string, fields map[string]string) error {
 	fields["base"] = baseColor(fitted)
 	fields["photo_height"] = strconv.Itoa(shown)
 	fields["photo_class"] = "has-photo"
-	fields["photo"] = `<img class="photo" src="data:image/jpeg;base64,` + base64.StdEncoding.EncodeToString(data.Bytes()) + `">`
+	fields["photo"] = `<img class="photo" src="` + dataURL("image/jpeg", data.Bytes()) + `">`
 	return nil
 }
 

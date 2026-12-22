@@ -28,7 +28,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-// NoneBot 在首个文本段上取最长命令前缀，只有前缀之后的段属于参数。
+// 在首个文本段上取最长命令前缀，只有前缀之后的段属于参数。
 func parseCommand(e *zero.Event) (cmd, rest, reply, target string) {
 	parts := e.Message
 	self := strconv.FormatInt(e.SelfID, 10)
@@ -200,7 +200,8 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			views, err := p.tokens(group)
 			if err != nil {
 				p.Store.Warningf("统计读取失败: %v", err)
-				views = nil
+				ctx.Send("统计读取失败")
+				return
 			}
 			sections, fallback := cards.TokenStats(views)
 			p.card(ctx, "token_stats", map[string]string{"sections": sections, "date": time.Now().Format("统计至 1 月 2 日 15:04")}, fallback)
@@ -236,15 +237,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			p.showGroup(ctx, group, cmd)
 			return
 		}
-		if cmd == "reset" && strings.EqualFold(rest, "confirm") {
-			p.mu.RLock()
-			enabled := p.sessions[group] != nil
-			p.mu.RUnlock()
-			if enabled {
-				ctx.Send("即将重置，会先执行一次数据备份...")
-			}
-		}
-		response, err := p.command(group, cmd, rest)
+		response, err := p.command(ctx, group, cmd, rest)
 		if err != nil {
 			log.Error().Err(err).Msg("执行管理命令失败")
 			p.Store.Diagnostic("ERROR", err.Error())
@@ -418,6 +411,10 @@ func (p *Plugin) query(ctx *zero.Ctx, group, target string) {
 		ctx.Send("本群尚未启用 AI 功能。")
 		return
 	}
+	if s.Role.Name == "" {
+		ctx.Send("本群还没设人设，先 set_preset 吧。")
+		return
+	}
 	user := strconv.FormatInt(ctx.Event.UserID, 10)
 	target = cmp.Or(target, user)
 	name := cmp.Or(s.MemberName(ctx.Event.SelfID, target, false), target)
@@ -426,10 +423,6 @@ func (p *Plugin) query(ctx *zero.Ctx, group, target string) {
 		return
 	}
 	ctx.Send("正在回溯记忆深处...")
-	if s.Role.Name == "" {
-		ctx.Send("本群还没设人设，先 set_preset 吧。")
-		return
-	}
 
 	page, err := s.Impression(target, name)
 	if err != nil {
@@ -504,22 +497,22 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 	}
 	if cmd == "status" {
 		view := s.Overview()
-		groupView := cards.GroupView{Name: name, Summary: state.Summary, Mood: chat.Mood(state, true), Unread: view["unread"].(int)}
+		groupView := cards.GroupView{Name: name, Summary: view.Summary, Mood: chat.Mood(state, true), Unread: view.Unread}
 		look := "本次启动还没看过群"
-		if ms, ok := view["last_look_ms"].(int64); ok {
-			groupView.Look = time.UnixMilli(ms)
+		if view.LastLookMs != nil {
+			groupView.Look = time.UnixMilli(*view.LastLookMs)
 			look = "上次看群 " + groupView.Look.Format("15:04")
 		}
-		groupState := fmt.Sprintf("未读 %v 条，%s；%s", groupView.Unread, look, groupView.Mood)
+		groupState := fmt.Sprintf("未读 %d 条，%s；%s", groupView.Unread, look, groupView.Mood)
 		var muted string
-		if ms, ok := view["muted_until_ms"].(int64); ok {
-			groupView.Muted = time.UnixMilli(ms)
+		if view.MutedUntilMs != nil {
+			groupView.Muted = time.UnixMilli(*view.MutedUntilMs)
 			muted = "，禁言到 " + groupView.Muted.Format("01-02 15:04")
 		}
-		summary := "\n摘要：" + cmp.Or(state.Summary, "无")
+		summary := "\n摘要：" + cmp.Or(view.Summary, "无")
 
-		calls := p.Timeline.CallCount(state.Preset)
-		fallback := "\n人设：" + cmp.Or(state.Preset, "未设（不说话）") + muted + "\n" +
+		calls := p.Timeline.CallCount(view.Preset)
+		fallback := "\n人设：" + cmp.Or(view.Preset, "未设（不说话）") + muted + "\n" +
 			status.StatusText(calls) + "\n本群：" + groupState + summary
 		if s.Role.Name == "" {
 			ctx.Send(message.Message{message.Text(fallback)})
@@ -527,12 +520,12 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		}
 		fields := cards.Status(s.Role.Name, groupView, status.Today(), status.Until, calls, status.Plan, time.Now())
 		var digest string
-		err := p.DB.QueryRow(`SELECT digest FROM nyabot_photos WHERE preset=? ORDER BY kind='selfie' DESC,created_at DESC LIMIT 1`, state.Preset).Scan(&digest)
-		if err == nil && filepath.Base(digest) == digest {
+		err := p.DB.QueryRow(`SELECT digest FROM nyabot_photos WHERE preset=? ORDER BY kind='selfie' DESC,created_at DESC LIMIT 1`, view.Preset).Scan(&digest)
+		if err == nil {
 			if err := cards.Wallpaper(filepath.Join(p.Settings.DataDir, "photos", digest+".jpg"), fields); err != nil {
 				p.Store.Warningf("读取壁纸失败: %v", err)
 			}
-		} else if err != nil && err != sql.ErrNoRows {
+		} else if err != sql.ErrNoRows {
 			p.Store.Warningf("读取壁纸失败: %v", err)
 		}
 		p.card(ctx, "status", fields, fallback)
@@ -542,7 +535,7 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		ctx.Send("本群还没设人设（或预设文件不在），先 set_preset")
 		return
 	}
-	rows, err := p.records(`SELECT cast(date AS text) AS day,scope,changes FROM nyabot_persona_history
+	rows, err := p.DB.Query(`SELECT cast(date AS text),scope,changes FROM nyabot_persona_history
 		WHERE ((scope='life' AND key=?) OR (scope='group' AND key=?)) AND changes NOT IN ('','无')
 		ORDER BY date DESC,id DESC`, state.Preset, group+":"+state.Preset)
 	if err != nil {
@@ -550,14 +543,26 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		ctx.Send("读取人设改动失败")
 		return
 	}
+	defer rows.Close()
 	var history []cards.Change
-	for _, row := range rows {
-		day, err := time.Parse(time.DateOnly, row["day"].(string))
+	for rows.Next() {
+		var dayText, scope, changes string
+		if err := rows.Scan(&dayText, &scope, &changes); err != nil {
+			p.Store.Warningf("%v", err)
+			ctx.Send("读取人设改动失败")
+			return
+		}
+		day, err := time.Parse(time.DateOnly, dayText)
 		if err != nil {
 			p.Store.Warningf("人设历史日期无效: %v", err)
 			continue
 		}
-		history = append(history, cards.Change{Day: day, Scope: row["scope"].(string), Text: row["changes"].(string)})
+		history = append(history, cards.Change{Day: day, Scope: scope, Text: changes})
+	}
+	if err := rows.Err(); err != nil {
+		p.Store.Warningf("%v", err)
+		ctx.Send("读取人设改动失败")
+		return
 	}
 	_, diary := status.Lines()
 	fields, fallback, err := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.Layer, name, history, diary, time.Now())
@@ -688,10 +693,11 @@ func presetList(presets map[string]config.Preset) string {
 	return "可选的预设:\n" + strings.Join(entries, "")
 }
 
-func (p *Plugin) command(group, cmd, rest string) (string, error) {
+func (p *Plugin) command(ctx *zero.Ctx, group, cmd, rest string) (string, error) {
 	if p.ctx.Err() != nil {
 		return "", p.ctx.Err()
 	}
+	action, arg := cmd, rest
 	switch cmd {
 	case "help":
 		return helpText(group == "0"), nil
@@ -714,14 +720,15 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		if group == "0" {
 			return "", nil
 		}
-		cmd, rest = rest, ""
-		if i := strings.IndexFunc(cmd, unicode.IsSpace); i >= 0 {
-			cmd, rest = cmd[:i], strings.TrimSpace(cmd[i:])
+		sub, preset := rest, ""
+		if i := strings.IndexFunc(sub, unicode.IsSpace); i >= 0 {
+			sub, preset = sub[:i], strings.TrimSpace(sub[i:])
 		}
-		cmd = strings.ToLower(cmd)
-		if cmd != "enable" && cmd != "disable" {
+		sub = strings.ToLower(sub)
+		if sub != "enable" && sub != "disable" {
 			return "指令格式错误。请使用: autochat enable [预设] 或 autochat disable", nil
 		}
+		action, arg = sub, preset
 	case "presets":
 		p.mu.RLock()
 		enabled := p.sessions[group] != nil
@@ -729,13 +736,13 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		if !enabled {
 			return disabledGroup, nil
 		}
-		return presetList(config.Presets()) + "使用方法: set_presets <预设名称>\n", nil
+		return presetList(config.Presets()) + "使用方法: set_preset <预设名称>\n", nil
 	case "set_preset":
-		if rest == "" {
+		if arg == "" {
 			return "请提供<预设文件名>", nil
 		}
 	case "reset":
-		if !strings.EqualFold(rest, "confirm") {
+		if !strings.EqualFold(arg, "confirm") {
 			return "危险操作：将清空本群会话、记忆和画像。确认执行请发送：reset confirm", nil
 		}
 	default:
@@ -749,13 +756,13 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 	p.mu.RLock()
 	s := p.sessions[group]
 	p.mu.RUnlock()
-	if cmd != "enable" && s == nil {
-		if cmd == "disable" {
+	if action != "enable" && s == nil {
+		if action == "disable" {
 			return "本群 Autochat 未启用", nil
 		}
 		return disabledGroup, nil
 	}
-	switch cmd {
+	switch action {
 	case "disable":
 		if _, err := p.DB.Exec(`DELETE FROM nyabot_enabled_groups WHERE group_id=?`, group); err != nil {
 			return "", err
@@ -766,6 +773,7 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 		s.Stop()
 		return "Autochat 已在本群禁用", nil
 	case "reset":
+		ctx.Send("即将重置，会先执行一次数据备份...")
 		if err := storage.Backup(p.DB, p.Settings.DataDir); err != nil {
 			log.Error().Err(err).Msg("重置前备份失败")
 			p.Store.Diagnostic("ERROR", err.Error())
@@ -781,35 +789,36 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 			p.mu.Unlock()
 		}
 		return "已重置会话", err
-	}
-	if cmd == "enable" && s != nil {
-		if rest != "" {
-			return "本群 Autochat 已处于启用状态\n换人设请用 set_preset <文件名>", nil
+	case "enable":
+		if s != nil {
+			if arg != "" {
+				return "本群 Autochat 已处于启用状态\n换人设请用 set_preset <文件名>", nil
+			}
+			return "本群 Autochat 已处于启用状态", nil
 		}
-		return "本群 Autochat 已处于启用状态", nil
 	}
 	presets := config.Presets()
-	resume := cmd == "enable" && rest == ""
+	resume := action == "enable" && arg == ""
 	if resume {
-		err := p.DB.QueryRow(`SELECT preset FROM nyabot_sessions WHERE id=?`, group).Scan(&rest)
+		err := p.DB.QueryRow(`SELECT preset FROM nyabot_sessions WHERE id=?`, group).Scan(&arg)
 		if err != nil && err != sql.ErrNoRows {
 			return "", err
 		}
 	}
-	if rest == "" {
+	if arg == "" {
 		return "第一次启用要先选人设。\n" + presetList(presets) + "用法: autochat enable <预设>", nil
 	}
-	requested := rest
-	if _, ok := presets[rest+".json"]; !resume && !strings.HasSuffix(rest, ".json") && ok {
-		rest += ".json"
+	requested := arg
+	if _, ok := presets[arg+".json"]; !resume && !strings.HasSuffix(arg, ".json") && ok {
+		arg += ".json"
 	}
-	if _, ok := presets[rest]; !resume && !ok {
-		if cmd == "enable" {
-			return "不存在的预设: " + rest + "\n" + presetList(presets), nil
+	if _, ok := presets[arg]; !resume && !ok {
+		if action == "enable" {
+			return "不存在的预设: " + arg + "\n" + presetList(presets), nil
 		}
-		return "不存在的预设: " + rest, nil
+		return "不存在的预设: " + arg, nil
 	}
-	next, err := p.Reconfigure(p.ctx, group, rest, s, false)
+	next, err := p.Reconfigure(p.ctx, group, arg, s, false)
 	if next != nil {
 		p.mu.Lock()
 		p.sessions[group] = next
@@ -818,8 +827,8 @@ func (p *Plugin) command(group, cmd, rest string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if cmd == "set_preset" {
+	if action == "set_preset" {
 		return "预设已加载: " + requested, nil
 	}
-	return "Autochat 已在本群启用，人设：" + rest, nil
+	return "Autochat 已在本群启用，人设：" + arg, nil
 }

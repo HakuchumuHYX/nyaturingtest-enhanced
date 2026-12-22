@@ -14,6 +14,14 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+func round2(v float64) float64 {
+	r := math.RoundToEven(v*100) / 100
+	if r == 0 {
+		return 0
+	}
+	return r
+}
+
 func settle(state storage.State, now time.Time) [3]float64 {
 	hours := max(0, now.Sub(state.Updated).Hours())
 	return [3]float64{
@@ -31,6 +39,43 @@ func SettledAffinity(level float64, updated, now time.Time) float64 {
 	return level * math.Exp2(-max(0, now.Sub(updated).Hours())/72)
 }
 
+func settleAffinity(level float64, updated string, now time.Time) (float64, error) {
+	if level >= 0 {
+		return level, nil
+	}
+	last, err := storage.ParseTime(updated)
+	if err != nil {
+		return level, err
+	}
+	return SettledAffinity(level, last, now), nil
+}
+
+func parseAffinityDelta(change gjson.Result) int64 {
+	switch change.Type {
+	case gjson.Null:
+		return 0
+	case gjson.Number:
+		delta, err := strconv.ParseInt(strings.TrimSpace(change.Raw), 10, 64)
+		if err != nil {
+			log.Warn().Err(err).Str("raw", change.Raw).Msg("好感度变化无效")
+			return 0
+		}
+		return delta
+	case gjson.String:
+		delta, err := strconv.ParseInt(strings.TrimSpace(change.Str), 10, 64)
+		if err != nil {
+			log.Warn().Err(err).Str("raw", change.Raw).Msg("好感度变化无效")
+			return 0
+		}
+		return delta
+	default:
+		if change.Exists() {
+			log.Warn().Str("raw", change.Raw).Msg("好感度变化无效")
+		}
+		return 0
+	}
+}
+
 func emotion(current [3]float64, raw gjson.Result) ([3]float64, bool) {
 	valid := false
 	for i, key := range []string{"valence", "arousal", "dominance"} {
@@ -38,10 +83,11 @@ func emotion(current [3]float64, raw gjson.Result) ([3]float64, bool) {
 		if !v.Exists() {
 			continue
 		}
-		target, err := strconv.ParseFloat(strings.TrimSpace(v.String()), 64)
 		if v.Type == gjson.True || v.Type == gjson.False {
-			target, err = v.Float(), nil
+			log.Warn().Str("key", key).Str("raw", v.Raw).Msg("无效心情字段")
+			return current, false
 		}
+		target, err := strconv.ParseFloat(strings.TrimSpace(v.String()), 64)
 		if err != nil || math.IsNaN(target) || math.IsInf(target, 0) {
 			log.Warn().Err(err).Str("key", key).Msg("无效心情字段")
 			return current, false
@@ -114,23 +160,11 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
-			if level < 0 {
-				last, err := storage.ParseTime(updated)
-				if err != nil {
-					return err
-				}
-				level = SettledAffinity(level, last, now)
+			level, err = settleAffinity(level, updated, now)
+			if err != nil {
+				return err
 			}
-			change := changes[user]
-			delta := change.Int()
-			if change.Type == gjson.String {
-				var parseErr error
-				delta, parseErr = strconv.ParseInt(strings.TrimSpace(change.Str), 10, 64)
-				if parseErr != nil {
-					log.Warn().Err(parseErr).Msg("好感度变化无效")
-					delta = 0
-				}
-			}
+			delta := parseAffinityDelta(changes[user])
 			level = max(-100, min(100, level+float64(max(-5, min(5, delta)))))
 			stamp := storage.Stamp(now)
 			_, err = tx.Exec(`INSERT INTO nyabot_user_profiles(session_id,user_id,interaction_count,

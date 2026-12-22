@@ -105,12 +105,9 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 	if interactions == 0 && summary == "" && personal == "" && other == "" {
 		return nil, nil
 	}
-	if level < 0 {
-		stamp, err := storage.ParseTime(updated)
-		if err != nil {
-			return nil, err
-		}
-		level = SettledAffinity(level, stamp, time.Now())
+	level, err = settleAffinity(level, updated, time.Now())
+	if err != nil {
+		return nil, err
 	}
 	affinity := int(math.RoundToEven(level))
 	args := map[string]string{
