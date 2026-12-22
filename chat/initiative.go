@@ -150,7 +150,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 		return nil
 	}
 	replies := parseReplies([]gjson.Result{result}, nil, s.Settings.Image.Model != "")
-	s.dispatch(self, replies, history, nil)
+	s.dispatch(self, replies, history, nil, nil)
 	if !s.Snapshot().Spoke.After(state.Spoke) {
 		return nil
 	}

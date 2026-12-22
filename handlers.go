@@ -274,7 +274,9 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			if raw.Get("sub_type").Str != "add" || !raw.Get("likes.0").Exists() {
 				return
 			}
-			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			if e.UserID != e.SelfID {
+				m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			}
 			m.ReactionID = raw.Get("message_id").String()
 			if err := s.Reaction(e.SelfID, m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
 				p.Store.Warningf("%v", err)
@@ -294,7 +296,9 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				return
 			}
 			m.Poke = true
-			m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			if e.UserID != e.SelfID {
+				m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
+			}
 			target := raw.Get("target_id").String()
 			name := cmp.Or(s.MemberName(e.SelfID, target, false), target)
 			m.ToMe = raw.Get("target_id").Int() == e.SelfID
@@ -359,7 +363,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		default:
 			return
 		}
-		if !m.Poke || m.Name == s.Role.Name {
+		if !m.Poke || e.UserID == e.SelfID {
 			if err := s.RecordAction(m); err != nil {
 				p.Store.Warningf("%v", err)
 			}

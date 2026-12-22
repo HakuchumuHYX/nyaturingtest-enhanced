@@ -458,7 +458,7 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 		case <-time.After(delay):
 		}
 	}
-	s.dispatch(self, replies, history, album)
+	s.dispatch(self, replies, history, unread, album)
 	return 0
 }
 
@@ -541,7 +541,7 @@ func (s *Session) preparePhoto(item reply, album map[string]images.Media) (image
 }
 
 // dispatch 按顺序发送回复，每条之间模拟打字停顿；发送失败或会话结束时回收未发出的媒体。
-func (s *Session) dispatch(self int64, replies []reply, history []messages.Message, album map[string]images.Media) {
+func (s *Session) dispatch(self int64, replies []reply, history, unread []messages.Message, album map[string]images.Media) {
 	type part struct {
 		text  string
 		media images.Media
@@ -577,7 +577,8 @@ func (s *Session) dispatch(self int64, replies []reply, history []messages.Messa
 			}
 		}
 		target := item.target
-		if target != "" && !slices.ContainsFunc(history, func(m messages.Message) bool { return m.PlatformID() == target }) {
+		hasTarget := func(m messages.Message) bool { return m.PlatformID() == target }
+		if target != "" && !slices.ContainsFunc(history, hasTarget) && !slices.ContainsFunc(unread, hasTarget) {
 			target = ""
 		}
 		for j, p := range outgoing {

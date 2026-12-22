@@ -147,7 +147,7 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 	}
 	name := messages.DistinctName(cmp.Or(sender.Get("card").Str, sender.Get("nickname").Str, "未知"), uid, s.Role.Name)
 	if uid == fmt.Sprint(self) {
-		if stored.Name == s.Role.Name {
+		if s.Role.Name != "" && stored.Name == s.Role.Name {
 			name = s.Role.Name
 		} else {
 			uid, name = messages.GroupBot, "群里的bot"
@@ -229,19 +229,22 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 	if self != 0 && s.self == 0 {
 		s.self = self
 	}
+	selfID := strconv.FormatInt(self, 10)
+	byBot := m.User == selfID
 	recent := s.history[max(0, len(s.history)-20):]
 	for _, target := range recent {
 		if target.ID != m.ReactionID {
 			continue
 		}
 		who := " " + target.Name + " 的"
-		if target.Name == s.Role.Name {
+		if s.Role.Name != "" && target.Name == s.Role.Name {
 			who = "你的"
 		}
+		m.ReactionOwn = target.User == messages.GroupBot || target.User == selfID || (s.Role.Name != "" && target.Name == s.Role.Name)
 		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Prefix(target.Content, 20), name)
-		if m.Name != s.Role.Name {
+		if !byBot {
 			for i, prev := range recent {
-				if prev.ReactionID == m.ReactionID && prev.Name != s.Role.Name && prev.ReactionEmoji == emoji {
+				if prev.ReactionID == m.ReactionID && prev.User != selfID && prev.ReactionEmoji == emoji {
 					// 复用原记录 ID 原地更新库内行，保留最新时间挪到窗口末尾以重新进入未读。
 					m.ID = prev.ID
 					m.Reactors = slices.Clone(prev.Reactors)
@@ -274,7 +277,7 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 		if err := s.remember(m); err != nil {
 			return err
 		}
-		if m.Name != s.Role.Name && s.self != 0 {
+		if !byBot && s.self != 0 {
 			s.Wake()
 		}
 		break
@@ -298,7 +301,7 @@ func (s *Session) resolveActions(self int64, batch []messages.Message, feedback 
 		emoji := s.faceIDs[name]
 		canonical := cmp.Or(s.faceNames[emoji], name)
 		s.faces.Unlock()
-		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name {
+		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name && !m.ReactionOwn {
 			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.PlatformID()), 10, 64)
 			if err == nil && id != 0 {
 				actions.messageID, actions.emojiID, actions.react = id, emoji, canonical

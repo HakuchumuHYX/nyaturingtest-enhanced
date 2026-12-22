@@ -162,7 +162,7 @@ func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
 		names[m.User] = m.Name
 	}
 	for _, m := range unread {
-		if m.Name == s.Role.Name || m.User == messages.GroupBot || seen[m.User] {
+		if m.User == "" || m.Name == s.Role.Name || m.User == messages.GroupBot || seen[m.User] {
 			continue
 		}
 		seen[m.User] = true

@@ -101,7 +101,7 @@ func (s *Session) apply(unread []messages.Message, feedback gjson.Result, climbi
 		}
 		counts := map[string]int{}
 		for _, m := range unread {
-			if m.User != messages.GroupBot && m.Name != s.Role.Name {
+			if m.User != "" && m.User != messages.GroupBot && m.Name != s.Role.Name {
 				counts[m.User]++
 			}
 		}

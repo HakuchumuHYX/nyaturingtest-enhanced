@@ -77,6 +77,7 @@ type Message struct {
 	Content, OwnText                         string
 	Time                                     time.Time
 	ToMe, Poke, Notice, Forward, Substantive bool
+	ReactionOwn                              bool
 	Mentions                                 map[string]string
 	ReplyID                                  string
 }
@@ -289,6 +290,7 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 				continue
 			}
 			content := original.Content
+			pictures := original.Pictures
 			if utf8.RuneCountInString(content) > 800 {
 				content = string([]rune(content)[:800])
 				for _, pic := range original.Pictures {
@@ -296,10 +298,16 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 						content = content[:start]
 					}
 				}
+				pictures = make([]Picture, 0, len(original.Pictures))
+				for _, pic := range original.Pictures {
+					if strings.Contains(content, pic.Marker) {
+						pictures = append(pictures, pic)
+					}
+				}
 				content += "..."
 			}
 			fmt.Fprintf(&body, ` [回复 %s: "%s"] `, original.Name, content)
-			m.Pictures = append(m.Pictures, original.Pictures...)
+			m.Pictures = append(m.Pictures, pictures...)
 			continue
 		case "at":
 			id := data.Get("qq").String()
