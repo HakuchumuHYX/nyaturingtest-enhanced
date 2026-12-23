@@ -2,11 +2,16 @@
 package llm
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math"
 	"net/http"
 	"regexp"
@@ -33,6 +38,7 @@ type Client struct {
 	last     atomic.Pointer[webconsole.CallError]
 	Store    *webconsole.Store
 	db       *sql.DB
+	http     *http.Client
 	sdk      openai.Client
 	endpoint config.Endpoint
 	name     string
@@ -78,7 +84,7 @@ func New(db *sql.DB, httpClient *http.Client, name string, e config.Endpoint) *C
 		option.WithHTTPClient(httpClient),
 		option.WithMaxRetries(0),
 	)
-	return &Client{db: db, sdk: sdk, endpoint: e, name: name}
+	return &Client{db: db, http: httpClient, sdk: sdk, endpoint: e, name: name}
 }
 
 var thinkBlock = regexp.MustCompile(`(?s)<think>.*?</think>`)
@@ -162,6 +168,155 @@ func (c *Client) Daily(ctx context.Context, session, system, prompt string) (gjs
 	return c.generate(ctx, session, system, prompt, true)
 }
 
+type completionResult struct {
+	content string
+	finish  string
+	usage   storage.Usage
+}
+
+type statusError struct {
+	code int
+	msg  string
+}
+
+func (e statusError) Error() string {
+	return fmt.Sprintf("HTTP %d: %s", e.code, e.msg)
+}
+
+func (c *Client) postStream(ctx context.Context, req map[string]any) (completionResult, error) {
+	e := c.endpoint
+	payload := maps.Clone(req)
+	payload["stream"] = true
+	payload["stream_options"] = map[string]any{"include_usage": true}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return completionResult{}, err
+	}
+	idleTimeout := e.Duration()
+	totalTimeout := max(15*time.Minute, idleTimeout*4)
+	streamCtx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+	var idleFired atomic.Bool
+	idle := time.AfterFunc(idleTimeout, func() {
+		idleFired.Store(true)
+		cancel()
+	})
+	defer idle.Stop()
+
+	httpReq, err := http.NewRequestWithContext(streamCtx, http.MethodPost, e.URL+"/chat/completions", bytes.NewReader(encoded))
+	if err != nil {
+		return completionResult{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+e.Key)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+
+	resp, err := c.http.Do(httpReq)
+	if err != nil {
+		if ctx.Err() == nil && idleFired.Load() {
+			return completionResult{}, fmt.Errorf("流式响应空闲超时 (%v): %w", idleTimeout, context.DeadlineExceeded)
+		}
+		return completionResult{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		return completionResult{}, statusError{code: resp.StatusCode, msg: strings.TrimSpace(string(body))}
+	}
+
+	reader := bufio.NewReaderSize(resp.Body, 64*1024)
+	var content strings.Builder
+	var out completionResult
+	var sawDone bool
+	for {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			idle.Reset(idleTimeout)
+			trimmed := strings.TrimSpace(line)
+			if data, ok := strings.CutPrefix(trimmed, "data:"); ok {
+				data = strings.TrimSpace(data)
+				if data == "[DONE]" {
+					sawDone = true
+					break
+				}
+				if data != "" {
+					chunk := gjson.Parse(data)
+					if errNode := chunk.Get("error"); errNode.Exists() {
+						msg := cmp.Or(errNode.Get("message").Str, errNode.Raw)
+						return completionResult{}, fmt.Errorf("流式响应错误: %s", msg)
+					}
+					if choice := chunk.Get("choices.0"); choice.Exists() {
+						if delta := choice.Get("delta.content").Str; delta != "" {
+							content.WriteString(delta)
+						}
+						if finish := choice.Get("finish_reason").Str; finish != "" {
+							out.finish = finish
+						}
+					}
+					if u := chunk.Get("usage"); u.Exists() && u.IsObject() {
+						prompt := u.Get("prompt_tokens").Int()
+						cached := u.Get("prompt_tokens_details.cached_tokens").Int()
+						reasoning := u.Get("completion_tokens_details.reasoning_tokens").Int()
+						if reasoning == 0 {
+							reasoning = u.Get("reasoning_tokens").Int()
+						}
+						out.usage = storage.Usage{
+							Prompt:     prompt,
+							Completion: u.Get("completion_tokens").Int(),
+							Hit:        min(prompt, cached),
+							Reasoning:  reasoning,
+						}
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			if ctx.Err() == nil && idleFired.Load() {
+				return completionResult{}, fmt.Errorf("流式响应空闲超时 (%v): %w", idleTimeout, context.DeadlineExceeded)
+			}
+			return completionResult{}, readErr
+		}
+	}
+	if !sawDone && out.finish == "" {
+		return completionResult{}, fmt.Errorf("流式响应提前结束: %w", io.ErrUnexpectedEOF)
+	}
+	out.content = content.String()
+	out.usage.Finish = out.finish
+	return out, nil
+}
+
+func (c *Client) postOnce(ctx context.Context, req map[string]any, daily bool) (completionResult, error) {
+	if daily {
+		return c.postStream(ctx, req)
+	}
+	deadline, cancel := context.WithTimeout(ctx, c.endpoint.Duration())
+	defer cancel()
+	var response openai.ChatCompletion
+	if err := c.sdk.Post(deadline, "chat/completions", req, &response); err != nil {
+		return completionResult{}, err
+	}
+	if len(response.Choices) == 0 {
+		return completionResult{}, c.failure("invalid_response", errors.New("响应缺少 choices"))
+	}
+	choice := response.Choices[0]
+	u := response.Usage
+	usage := storage.Usage{
+		Prompt:     u.PromptTokens,
+		Completion: u.CompletionTokens,
+		Hit:        min(u.PromptTokens, u.PromptTokensDetails.CachedTokens),
+		Reasoning:  u.CompletionTokensDetails.ReasoningTokens,
+		Finish:     choice.FinishReason,
+	}
+	if usage.Reasoning == 0 {
+		usage.Reasoning = gjson.Get(u.RawJSON(), "reasoning_tokens").Int()
+	}
+	return completionResult{content: choice.Message.Content, finish: choice.FinishReason, usage: usage}, nil
+}
+
 func (c *Client) generate(ctx context.Context, session, system, prompt string, daily bool, images ...Image) (result gjson.Result, err error) {
 	start := time.Now()
 	defer func() {
@@ -200,17 +355,20 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 		if c.resume.Load() > time.Now().UnixMilli() {
 			return result, c.failure("circuit_open", errors.New("provider circuit breaker is open"))
 		}
-		deadline, cancel := context.WithTimeout(ctx, e.Duration())
-		var response openai.ChatCompletion
-		err = c.sdk.Post(deadline, "chat/completions", req, &response)
-		cancel()
+		var reply completionResult
+		reply, err = c.postOnce(ctx, req, daily)
 		delay := time.Duration(attempt) * 2 * time.Second
 		if err != nil {
 			if ctx.Err() != nil {
 				return result, ctx.Err()
 			}
 			var api *openai.Error
-			if errors.As(err, &api) {
+			var status statusError
+			var callErr *webconsole.CallError
+			switch {
+			case errors.As(err, &callErr):
+				return result, callErr
+			case errors.As(err, &api):
 				failure := webconsole.HTTPError(api.StatusCode, cmp.Or(api.Message, api.RawJSON()))
 				c.last.Store(failure)
 				if api.StatusCode == 429 {
@@ -220,51 +378,47 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 					return result, failure
 				}
 				err = failure
-			} else if webconsole.ErrorKind(err) == "network_error" {
+			case errors.As(err, &status):
+				failure := webconsole.HTTPError(status.code, status.msg)
+				c.last.Store(failure)
+				if status.code == 429 {
+					c.resume.Store(time.Now().Add(30 * time.Second).UnixMilli())
+				}
+				if status.code < 500 {
+					return result, failure
+				}
+				err = failure
+			case webconsole.ErrorKind(err) == "network_error":
 				err = c.failure("network_error", err)
-			} else {
+			default:
 				return result, c.failure("invalid_response", err)
 			}
-		} else if len(response.Choices) == 0 {
-			return result, c.failure("invalid_response", errors.New("响应缺少 choices"))
 		} else {
-			choice := response.Choices[0]
-			u := response.Usage
-			usage := storage.Usage{
-				Prompt:     u.PromptTokens,
-				Completion: u.CompletionTokens,
-				Hit:        min(u.PromptTokens, u.PromptTokensDetails.CachedTokens),
-				Reasoning:  u.CompletionTokensDetails.ReasoningTokens,
-				Finish:     choice.FinishReason,
-			}
-			if usage.Reasoning == 0 {
-				usage.Reasoning = gjson.Get(u.RawJSON(), "reasoning_tokens").Int()
-			}
-			if saveErr := storage.RecordUsage(c.db, session, e.Model, usage); saveErr != nil {
+			if saveErr := storage.RecordUsage(c.db, session, e.Model, reply.usage); saveErr != nil {
 				c.Store.Warningf("Token 写入失败: %v", saveErr)
 			}
-			if choice.FinishReason == "length" {
+			if reply.finish == "length" {
 				return result, c.failure("length", errors.New("finish_reason=length"))
 			}
 			if daily {
-				log.Info().Int64("prompt_tokens", usage.Prompt).Int64("completion_tokens", usage.Completion).Msg("daily_usage")
-				if choice.FinishReason != "" && choice.FinishReason != "stop" {
-					return result, c.failure("invalid_response", fmt.Errorf("群层请求未正常结束: %s", choice.FinishReason))
+				log.Info().Int64("prompt_tokens", reply.usage.Prompt).Int64("completion_tokens", reply.usage.Completion).Msg("daily_usage")
+				if reply.finish != "" && reply.finish != "stop" {
+					return result, c.failure("invalid_response", fmt.Errorf("群层请求未正常结束: %s", reply.finish))
 				}
 			}
-			if strings.TrimSpace(choice.Message.Content) == "" {
+			if strings.TrimSpace(reply.content) == "" {
 				err = c.failure("empty_content", errors.New("模型返回空内容"))
 				delay = 200 * time.Millisecond
 			} else if daily {
 				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
-				parsed, parseErr := parseStrict(choice.Message.Content)
+				parsed, parseErr := parseStrict(reply.content)
 				if parseErr != nil {
-					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(choice.Message.Content)).Str("preview", prompts.Limit(strings.TrimSpace(choice.Message.Content), 200)).Err(parseErr).Msg("daily_invalid_json")
+					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(reply.content)).Str("preview", prompts.Limit(strings.TrimSpace(reply.content), 200)).Err(parseErr).Msg("daily_invalid_json")
 					return result, c.failure("invalid_json", parseErr)
 				}
 				return parsed, nil
 			} else {
-				parsed, parseErr := parse(choice.Message.Content)
+				parsed, parseErr := parse(reply.content)
 				if parseErr != nil {
 					return result, c.failure("invalid_json", parseErr)
 				}

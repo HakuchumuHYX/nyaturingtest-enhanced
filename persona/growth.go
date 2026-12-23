@@ -6,9 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -318,12 +320,18 @@ func (t *Timeline) dailyJSON(ctx context.Context, session, prompt string, valida
 	}, validate)
 }
 
+const (
+	// 超出此字节数时触发分块并发提取，常规群与千条级热闹群维持单次直出以保留完整语境并避免多轮归并开销。
+	dailyChunkBytes       = 240_000
+	dailyExtractConcLimit = 6
+)
+
 func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, batch []dayMessage, finalLimit int) (string, error) {
 	fields := map[string]string{"day": day}
 	extract := prompts.Render(prompts.DailyExtract, fields)
 	merge := prompts.Render(prompts.DailyMerge, fields)
-	limit := t.Client.MaterialBytes(prompts.JsonSystemPrompt, extract)
-	mergeLimit := t.Client.MaterialBytes(prompts.JsonSystemPrompt, merge)
+	limit := min(t.Client.MaterialBytes(prompts.JsonSystemPrompt, extract), dailyChunkBytes)
+	mergeLimit := min(t.Client.MaterialBytes(prompts.JsonSystemPrompt, merge), dailyChunkBytes)
 	chunks, err := chunkMessages(lines, batch, limit)
 	if err != nil {
 		return "", err
@@ -332,18 +340,50 @@ func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, bat
 	fixed := extract
 	previousSize := 0
 	for round := 1; ; round++ {
-		var notes []string
+		roundCtx, cancel := context.WithCancel(l.Context)
+		notes := make([]string, len(chunks))
+		errs := make([]error, len(chunks))
+		slots := make(chan struct{}, dailyExtractConcLimit)
+		var wg sync.WaitGroup
 		for i, chunk := range chunks {
-			result, err := t.dailyJSON(l.Context, l.ID, fixed+chunk, func(res gjson.Result) error {
-				if strings.TrimSpace(res.Get("notes").Str) == "" {
-					return fmt.Errorf("缺少证据")
-				}
-				return nil
-			})
-			if err != nil {
-				return "", fmt.Errorf("提取第 %d 轮第 %d 块: %w", round, i+1, err)
+			acquired := false
+			select {
+			case slots <- struct{}{}:
+				acquired = true
+			case <-roundCtx.Done():
 			}
-			notes = append(notes, strings.TrimSpace(result.Get("notes").Str))
+			if !acquired {
+				break
+			}
+			wg.Go(func() {
+				defer func() { <-slots }()
+				result, callErr := t.dailyJSON(roundCtx, l.ID, fixed+chunk, func(res gjson.Result) error {
+					if strings.TrimSpace(res.Get("notes").Str) == "" {
+						return fmt.Errorf("缺少证据")
+					}
+					return nil
+				})
+				if callErr != nil {
+					errs[i] = fmt.Errorf("提取第 %d 轮第 %d 块: %w", round, i+1, callErr)
+					cancel()
+					return
+				}
+				notes[i] = strings.TrimSpace(result.Get("notes").Str)
+			})
+		}
+		wg.Wait()
+		cancel()
+		var firstErr error
+		for _, callErr := range errs {
+			if callErr == nil {
+				continue
+			}
+			if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(callErr, context.Canceled)) {
+				firstErr = callErr
+			}
+		}
+		if firstErr != nil {
+			return "", firstErr
 		}
 		material := strings.Join(notes, "\n")
 		if len(material) <= finalLimit {
@@ -440,8 +480,9 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 	if limit <= 0 {
 		return fmt.Errorf("群层固定提示词已超出上下文容量")
 	}
-	if len(material) > limit {
-		material, err = t.groupEvidence(l, date, lines, batch, limit)
+	directLimit := min(limit, dailyChunkBytes)
+	if len(material) > directLimit {
+		material, err = t.groupEvidence(l, date, lines, batch, directLimit)
 		if err != nil {
 			return err
 		}
