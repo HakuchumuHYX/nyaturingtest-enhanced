@@ -32,13 +32,16 @@ type RecallError struct{ error }
 
 // Index 按群懒加载记忆向量索引；首次检索时读取该群全部带向量的记忆，代际变化后重新加载。
 type Index struct {
-	DB     *sql.DB
-	HTTP   *http.Client
-	Config *config.Settings
-	Group  string
-	Store  *webconsole.Store
-	mu     sync.Mutex
-	loaded *indexData
+	DB           *sql.DB
+	HTTP         *http.Client
+	Config       *config.Settings
+	Group        string
+	Store        *webconsole.Store
+	mu           sync.Mutex
+	loaded       *indexData
+	jargonMu     sync.Mutex
+	jargonLoaded []jargonEntry
+	jargonReady  bool
 }
 
 // indexData 是加载后不可变的群记忆快照；向量按行连续存放，避免每行单独分配。

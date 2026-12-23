@@ -68,6 +68,8 @@ func (p *Plugin) maintain() {
 	}
 	deleted := remove(`DELETE FROM nyabot_memories WHERE expires_at<?`)
 	forgotten := remove(`DELETE FROM nyabot_threads WHERE forget_at<=?`)
+	jargonPruned, err := memory.PruneJargons(p.ctx, p.DB, time.Now())
+	record(err)
 	index := memory.Index{Store: p.Store, DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
 	var filled, pending int
 	record(index.Fill(p.ctx, &filled))
@@ -84,6 +86,7 @@ func (p *Plugin) maintain() {
 	}
 	detail, err := json.Marshal(map[string]any{
 		"errors": failures, "groups": groupStats, "personas": personaStats, "threads_forgotten": forgotten,
+		"jargon":   jargonPruned,
 		"memories": map[string]any{"deleted": deleted, "filled": filled, "pending": pending},
 	})
 	if err != nil {

@@ -411,26 +411,31 @@ func (s *Session) Enqueue(m messages.Message, self int64) error {
 	return nil
 }
 
-// Recall 用撤回占位替换历史和当前批次中的消息正文，并同步到数据库。
-func (s *Session) Recall(id, content string) error {
+// Recall 在历史和当前批次的消息正文末尾附加撤回标注（保留原文），并同步到数据库。
+func (s *Session) Recall(id, note string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
 		return nil
 	}
-	delete(s.originals, id)
 	// 本轮还可能含有已移出 200 条窗口的补看消息。
 	if s.recalled != nil {
-		s.recalled[id] = content
+		s.recalled[id] = note
 	}
 	for _, items := range s.messageBatches() {
 		for i := range items {
 			if items[i].ID == id {
-				items[i].Recall(content)
+				items[i].Recall(note)
 			}
 		}
 	}
-	_, err := s.DB.Exec(`UPDATE nyabot_global_messages SET content=? WHERE session_id=? AND msg_id=?`, content, s.ID, id)
+	_, err := s.DB.Exec(`UPDATE nyabot_global_messages
+		SET content = CASE
+			WHEN content = '' THEN ?
+			WHEN substr(content, -length(?)) = ? THEN content
+			ELSE content || ' ' || ?
+		END
+		WHERE session_id=? AND msg_id=?`, note, note, note, note, s.ID, id)
 	return err
 }
 

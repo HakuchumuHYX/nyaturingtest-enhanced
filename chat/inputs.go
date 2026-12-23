@@ -255,11 +255,16 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 	m := settle(state, now)
 	emotion := Emotion{Valence: round2(m[0]), Arousal: round2(m[1]), Dominance: round2(m[2])}
 	profiles := s.profiles(unread, now)
+	jargons, err := s.index.MatchJargon(previous, unread)
+	if err != nil {
+		s.Store.Warningf("黑话匹配失败: %v", err)
+		jargons = []string{}
+	}
 	return map[string]any{
 		"bot_name": s.Role.Name, "appearance": s.Role.Appearance, "profile": s.Role.Profile,
 		"bottom_lines": s.Role.BottomLines, "self_life": state.Life, "self_in_group": state.Layer,
 		"presets": knowledge, "group_notes": state.Notes, "group_info": s.refreshGroupInfo(),
-		"related_profiles": profiles, "search_result": []string{}, "threads": []string{},
+		"related_profiles": profiles, "search_result": []string{}, "jargon": jargons, "threads": []string{},
 		"summary": prompts.Limit(state.Summary, 1200), "missed": []string{}, "recent_msgs": recent,
 		"new_msgs": newMsgs, "new_msg_speakers": speakers, "time_info": prompts.TimeInfo(now),
 		"emotion":           emotion,

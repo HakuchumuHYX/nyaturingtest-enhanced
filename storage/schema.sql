@@ -173,6 +173,23 @@ CREATE TABLE IF NOT EXISTS "nyabot_photos" (
     "last_sent_at" TIMESTAMP NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS "nyabot_jargon" (
+    "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    "session_id" VARCHAR(255) NOT NULL REFERENCES "nyabot_sessions" ("id") ON DELETE CASCADE,
+    "term" VARCHAR(64) NOT NULL,
+    "norm_term" VARCHAR(64) NOT NULL,
+    "meaning" TEXT NOT NULL DEFAULT '',
+    "status" VARCHAR(16) NOT NULL DEFAULT 'candidate',
+    "seen_count" INT NOT NULL DEFAULT 1,
+    "inferred_at_count" INT NOT NULL DEFAULT 0,
+    "web_checked" INT NOT NULL DEFAULT 0,
+    "contexts" JSON NOT NULL DEFAULT '[]',
+    "first_seen_at" TIMESTAMP NOT NULL,
+    "last_seen_at" TIMESTAMP NOT NULL,
+    "updated_at" TIMESTAMP NOT NULL,
+    CONSTRAINT "uq_nyabot_jargon_session_term" UNIQUE ("session_id", "norm_term")
+);
+
 CREATE INDEX IF NOT EXISTS idx_token_usage_model_time ON nyabot_token_usage(model_name, timestamp);
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_time ON nyabot_global_messages(session_id, time);
@@ -200,3 +217,5 @@ CREATE INDEX IF NOT EXISTS "idx_persona_history_key" ON "nyabot_persona_history"
 CREATE INDEX IF NOT EXISTS "idx_threads_session_forget" ON "nyabot_threads" ("session_id", "forget_at");
 
 CREATE INDEX IF NOT EXISTS "idx_nyabot_phot_session_d3c16d" ON "nyabot_photos" ("session_id");
+
+CREATE INDEX IF NOT EXISTS idx_jargon_session_status ON nyabot_jargon(session_id, status);

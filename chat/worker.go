@@ -141,12 +141,13 @@ func (s *Session) refreshMessages(previous, unread []messages.Message, focus int
 	}
 	for _, batch := range [][]messages.Message{previous, unread} {
 		for i, m := range batch {
-			if content, ok := s.recalled[m.ID]; ok {
-				batch[i].Recall(content)
-			} else if latest := current[m.ID]; m.ID != "" && latest != nil {
+			if latest := current[m.ID]; m.ID != "" && latest != nil {
 				originalTime := batch[i].Time
 				batch[i] = *latest
 				batch[i].Time = originalTime
+			}
+			if note, ok := s.recalled[m.ID]; ok {
+				batch[i].Recall(note)
 			}
 		}
 	}
@@ -484,6 +485,11 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	}
 	// Feedback、搜索和相册请求期间，消息可能已撤回或补齐图片。保持原下标和本轮边界。
 	inputs := s.chatMessages(fields, history[:start], unread, focus)
+	if jargons, err := s.index.MatchJargon(history[:start], unread); err != nil {
+		s.Store.Warningf("黑话匹配失败: %v", err)
+	} else {
+		fields["jargon"] = jargons
+	}
 	prompt, err := prompts.Dynamic(prompts.Chat, keys, fields, args)
 	if err != nil {
 		s.Store.Warningf("生成聊天提示失败: %v", err)

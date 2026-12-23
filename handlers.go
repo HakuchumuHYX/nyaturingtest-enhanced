@@ -277,11 +277,13 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			}
 			return
 		case "group_recall":
-			content := "[撤回了一条消息]"
-			if raw.Get("operator_id").String() != user {
-				content = "[一条消息被管理员撤回了]"
+			op := raw.Get("operator_id").String()
+			note := "[该消息已被本人撤回]"
+			if op != user {
+				who := cmp.Or(s.MemberName(e.SelfID, op, true), "管理员")
+				note = "[该消息已被 " + who + " 撤回]"
 			}
-			if err := s.Recall(raw.Get("message_id").String(), content); err != nil {
+			if err := s.Recall(raw.Get("message_id").String(), note); err != nil {
 				p.Store.Warningf("%v", err)
 			}
 			return

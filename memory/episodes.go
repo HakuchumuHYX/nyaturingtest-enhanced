@@ -399,13 +399,26 @@ func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, no
 	}
 	items := candidates(result.Get("facts"), batch, bot, nil, names, false)
 	items = append(items, candidates(result.Get("episodes"), batch, bot, nil, nil, true)...)
-	return index.save(ctx, items, batch, func(tx *sql.Tx) error {
+	var explained []string
+	err = index.save(ctx, items, batch, func(tx *sql.Tx) error {
 		if err := threads.Close(tx, result.Get("threads_done")); err != nil {
 			return err
 		}
 		if err := addThreads(tx, index.Group, bot, batch, result.Get("threads")); err != nil {
 			return err
 		}
+		var err error
+		explained, err = recordJargonsTx(ctx, tx, index.Group, bot, batch, result.Get("jargons"))
+		if err != nil {
+			return err
+		}
 		return advance(tx)
 	})
+	if err != nil {
+		return err
+	}
+	if _, err := index.InferDueJargons(ctx, client, explained, 2); err != nil {
+		log.Warn().Err(err).Str("group", index.Group).Msg("黑话推断失败")
+	}
+	return nil
 }

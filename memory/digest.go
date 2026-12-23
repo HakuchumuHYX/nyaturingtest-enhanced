@@ -22,19 +22,23 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-// Invalidate 丢弃已加载的群记忆索引，下次检索时从数据库重建。
+// Invalidate 丢弃已加载的群记忆索引和黑话缓存，下次检索时从数据库重建。
 func (index *Index) Invalidate() {
 	index.mu.Lock()
 	index.loaded = nil
 	index.mu.Unlock()
+	index.invalidateJargon()
 }
 
-// DigestStats 是一次整理中各成员档案和群志的更新统计。
+// DigestStats 是一次整理中各成员档案、群志和黑话推断的更新统计。
 type DigestStats struct {
-	Profiles       int  `json:"profiles"`
-	ProfilesFailed int  `json:"profiles_failed"`
-	Notes          bool `json:"notes"`
-	NotesFailed    bool `json:"notes_failed"`
+	Profiles        int  `json:"profiles"`
+	ProfilesFailed  int  `json:"profiles_failed"`
+	Notes           bool `json:"notes"`
+	NotesFailed     bool `json:"notes_failed"`
+	JargonInferred  int  `json:"jargon_inferred"`
+	JargonConfirmed int  `json:"jargon_confirmed"`
+	JargonFailed    int  `json:"jargon_failed"`
 }
 
 type fragment struct {
@@ -142,6 +146,13 @@ func (index *Index) Maintain(ctx context.Context, model *llm.Client, bot string)
 	if err != nil {
 		stats.NotesFailed = true
 		failures = append(failures, fmt.Errorf("群志: %w", err))
+	}
+	jargonStats, err := index.InferDueJargons(ctx, model, nil, 0)
+	stats.JargonInferred = jargonStats.Inferred
+	stats.JargonConfirmed = jargonStats.Confirmed
+	stats.JargonFailed = jargonStats.Failed
+	if err != nil {
+		failures = append(failures, fmt.Errorf("黑话推断: %w", err))
 	}
 	return stats, errors.Join(failures...)
 }

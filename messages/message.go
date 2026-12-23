@@ -93,12 +93,16 @@ func (m Message) PlatformID() string {
 	return m.ID
 }
 
-// Recall 把消息替换为撤回占位，清空原文、图片和实质内容标记。
-func (m *Message) Recall(content string) {
-	m.Content = content
-	m.OwnText = ""
-	m.Substantive = false
-	m.Pictures = nil
+// Recall 在消息正文末尾附加撤回标注，保留原文以便知晓原内容与撤回操作人。
+func (m *Message) Recall(note string) {
+	if strings.HasSuffix(m.Content, note) {
+		return
+	}
+	if m.Content == "" {
+		m.Content = note
+		return
+	}
+	m.Content += " " + note
 }
 
 // Action 判断消息是否为通知、戳一戳、贴表情或照片提示等非真实发言。

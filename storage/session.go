@@ -79,9 +79,9 @@ func Enable(tx *sql.Tx, group, preset string) error {
 	return err
 }
 
-// Reset 在事务中清空群记忆、画像、历史消息、群层和待办，并把会话状态恢复为初始值。
+// Reset 在事务中清空群记忆、画像、历史消息、群层、待办和黑话词典，并把会话状态恢复为初始值。
 func Reset(tx *sql.Tx, group string) error {
-	for _, table := range []string{"memories", "user_profiles", "global_messages", "persona_group", "threads"} {
+	for _, table := range []string{"memories", "user_profiles", "global_messages", "persona_group", "threads", "jargon"} {
 		if _, err := tx.Exec("DELETE FROM nyabot_"+table+" WHERE session_id=?", group); err != nil {
 			return err
 		}

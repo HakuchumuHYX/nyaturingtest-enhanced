@@ -675,18 +675,19 @@ type detailAffinity struct {
 }
 
 type groupDetail struct {
-	ID              string           `json:"id"`
-	GroupName       *string          `json:"group_name"`
-	Summary         string           `json:"summary"`
-	Messages        []detailMessage  `json:"messages"`
-	Threads         []detailThread   `json:"threads"`
-	Affinity        []detailAffinity `json:"affinity"`
-	PersonaGroup    string           `json:"persona_group"`
-	Journal         json.RawMessage  `json:"journal"`
-	Notes           string           `json:"notes"`
-	DigestedUntil   *string          `json:"digested_until"`
-	NotesUntilMs    *int64           `json:"notes_until_ms"`
-	EpisodesUntilMs *int64           `json:"episodes_until_ms"`
+	ID              string              `json:"id"`
+	GroupName       *string             `json:"group_name"`
+	Summary         string              `json:"summary"`
+	Messages        []detailMessage     `json:"messages"`
+	Threads         []detailThread      `json:"threads"`
+	Jargons         []memory.JargonItem `json:"jargons"`
+	Affinity        []detailAffinity    `json:"affinity"`
+	PersonaGroup    string              `json:"persona_group"`
+	Journal         json.RawMessage     `json:"journal"`
+	Notes           string              `json:"notes"`
+	DigestedUntil   *string             `json:"digested_until"`
+	NotesUntilMs    *int64              `json:"notes_until_ms"`
+	EpisodesUntilMs *int64              `json:"episodes_until_ms"`
 }
 
 func (p *Plugin) detail(s *chat.Session) (groupDetail, error) {
@@ -724,6 +725,10 @@ func (p *Plugin) detail(s *chat.Session) (groupDetail, error) {
 	if err != nil {
 		return groupDetail{}, err
 	}
+	jargons, err := memory.ListJargons(p.DB, s.ID)
+	if err != nil {
+		return groupDetail{}, err
+	}
 	var journal, notes, episodes string
 	var until *string
 	err = p.DB.QueryRow(`SELECT coalesce(g.journal,'[]'),nullif(cast(g.digested_until as text),''),
@@ -739,6 +744,7 @@ func (p *Plugin) detail(s *chat.Session) (groupDetail, error) {
 		Summary:         state.Summary,
 		Messages:        list,
 		Threads:         threads,
+		Jargons:         jargons,
 		Affinity:        affinity,
 		PersonaGroup:    state.Layer,
 		Journal:         json.RawMessage(journal),
