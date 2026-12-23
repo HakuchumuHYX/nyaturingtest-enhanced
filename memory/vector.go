@@ -22,10 +22,15 @@ import (
 	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
+	"autochat/plugins/nyaturingtest/storage"
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
-const instruction = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
+const (
+	instruction         = "Given a group chat message, retrieve memories about the chat members that are relevant to it"
+	memoryTouchLimit    = 5
+	memoryTouchCooldown = 24 * time.Hour
+)
 
 // RecallError 表示外部召回或向量异常，允许印象查询降级；数据库错误需直接上报。
 type RecallError struct{ error }
@@ -56,6 +61,8 @@ type record struct {
 	participants                                        []string
 	confidence, importance                              float64
 	correction                                          bool
+	lastRecalled                                        time.Time
+	recallCount                                         int
 }
 
 type match struct {
@@ -87,7 +94,8 @@ func (index *Index) load() error {
 		return err
 	}
 	rows, err := index.DB.Query(`SELECT id,content,subject_user_id,subject_user_name,speaker_user_id,
-		category,date,participant_ids,confidence,importance,is_correction,embedding_model,embedding
+		category,date,participant_ids,confidence,importance,is_correction,
+		coalesce(cast(last_recalled_at AS text),''),recall_count,embedding_model,embedding
 		FROM nyabot_memories WHERE session_id=? AND embedding IS NOT NULL ORDER BY created_at,id`, index.Group)
 	if err != nil {
 		return err
@@ -98,10 +106,14 @@ func (index *Index) load() error {
 	dim := 0
 	for rows.Next() {
 		var r record
-		var ids, model string
+		var ids, lastRaw, model string
 		var data []byte
 		err := rows.Scan(&r.id, &r.content, &r.subject, &r.name, &r.speaker, &r.category, &r.date, &ids,
-			&r.confidence, &r.importance, &r.correction, &model, &data)
+			&r.confidence, &r.importance, &r.correction, &lastRaw, &r.recallCount, &model, &data)
+		if err != nil {
+			return err
+		}
+		r.lastRecalled, err = storage.ParseTime(lastRaw)
 		if err != nil {
 			return err
 		}
@@ -336,9 +348,86 @@ func (index *Index) Search(ctx context.Context, unread []messages.Message, summa
 	if err != nil {
 		return nil, nil, err
 	}
-	log.Info().Str("group", index.Group).Int("queries", len(queries)).Int("matches", len(items)).Msg("rag_search")
 	lines, refs := formatLines(items)
+	touched := index.touchRecalled(ctx, items[:min(memoryTouchLimit, len(lines))], time.Now())
+	log.Info().Str("group", index.Group).Int("queries", len(queries)).Int("matches", len(items)).Int("touched", touched).Msg("rag_search")
 	return lines, refs, nil
+}
+
+func memoryExtendDays(category string, recallCount int) int {
+	n := min(max(recallCount, 1), 5)
+	if category == "event" || category == "episode" {
+		return min(180, 60+25*n)
+	}
+	return min(365, 150+45*n)
+}
+
+// touchRecalled 为群聊检索命中的前排记忆记一次有效触达，按 24 小时冷却延长过期时间，
+// 并原地更新内存快照，避免重载向量索引。
+func (index *Index) touchRecalled(ctx context.Context, items []match, now time.Time) int {
+	if len(items) == 0 {
+		return 0
+	}
+	type pending struct {
+		row      *record
+		newCount int
+	}
+	index.mu.Lock()
+	snapshot := index.loaded
+	var due []pending
+	for _, item := range items {
+		r := item.row
+		if r.lastRecalled.IsZero() || now.Sub(r.lastRecalled) >= memoryTouchCooldown {
+			due = append(due, pending{row: r, newCount: r.recallCount + 1})
+		}
+	}
+	index.mu.Unlock()
+	if len(due) == 0 {
+		return 0
+	}
+
+	stamp := storage.Stamp(now)
+	cutoff := storage.Stamp(now.Add(-memoryTouchCooldown))
+	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
+	updated := make([]pending, 0, len(due))
+	err := storage.Write(index.DB, func(tx *sql.Tx) error {
+		for _, p := range due {
+			exp := storage.Stamp(start.AddDate(0, 0, memoryExtendDays(p.row.category, p.newCount)+1))
+			res, err := tx.ExecContext(ctx, `UPDATE nyabot_memories
+				SET last_recalled_at=?, recall_count=recall_count+1,
+					expires_at=CASE WHEN expires_at IS NULL OR expires_at<? THEN ? ELSE expires_at END,
+					updated_at=?
+				WHERE session_id=? AND id=? AND (last_recalled_at IS NULL OR last_recalled_at<=?)`,
+				stamp, exp, exp, stamp, index.Group, p.row.id, cutoff)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				updated = append(updated, p)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Warn().Err(err).Str("group", index.Group).Msg("更新记忆活跃续期失败")
+		return 0
+	}
+	if len(updated) == 0 {
+		return 0
+	}
+	index.mu.Lock()
+	if index.loaded == snapshot {
+		for _, p := range updated {
+			p.row.lastRecalled = now
+			p.row.recallCount++
+		}
+	}
+	index.mu.Unlock()
+	return len(updated)
 }
 
 // About 召回关于指定用户的个人记忆和群内共享记忆，按用户是否参与拆成两段文本。
@@ -396,6 +485,17 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 		return nil, nil
 	}
 	items = index.rerank(ctx, items, queries, summary)
+	type recallMeta struct {
+		last  time.Time
+		count int
+	}
+	meta := make([]recallMeta, len(items))
+	index.mu.Lock()
+	for i, item := range items {
+		meta[i] = recallMeta{last: item.row.lastRecalled, count: item.row.recallCount}
+	}
+	index.mu.Unlock()
+	now := time.Now()
 	for i, item := range items {
 		r := item.row
 		day, err := time.ParseInLocation("20060102", r.date, time.Local)
@@ -419,8 +519,14 @@ func (index *Index) retrieve(ctx context.Context, queries, extra []string, summa
 		case r.subject != "":
 			weight *= .5
 		}
-		days := math.Floor(max(0, time.Since(day).Hours()/24))
-		items[i].score *= math.Exp(-days*decay) * weight * (.7 + .3*r.confidence) * (1 + .15*r.importance)
+		ageDays := math.Floor(max(0, now.Sub(day).Hours()/24))
+		effectiveDays := ageDays
+		if !meta[i].last.IsZero() {
+			recDays := math.Floor(max(0, now.Sub(meta[i].last).Hours()/24))
+			effectiveDays = 0.3*ageDays + 0.7*min(ageDays, recDays)
+		}
+		boost := 1 + 0.06*float64(min(meta[i].count, 5))
+		items[i].score *= math.Exp(-effectiveDays*decay) * weight * boost * (.7 + .3*r.confidence) * (1 + .15*r.importance)
 	}
 	slices.SortStableFunc(items, rank)
 	return items[:min(20, len(items))], nil

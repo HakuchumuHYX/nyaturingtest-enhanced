@@ -31,7 +31,7 @@ const (
 	jargonRejected    = "rejected"
 	jargonMaxContexts = 12
 	jargonMaxHits     = 6
-	jargonMaxPerGroup = 200
+	jargonMaxPerGroup = 300
 )
 
 var (
@@ -823,7 +823,29 @@ func ListJargons(db *sql.DB, group string) ([]JargonItem, error) {
 	return items, rows.Err()
 }
 
-// PruneJargons 清理长期未出现的黑话词条，并把单群有效词条数控制在上限内。
+func jargonRetentionDays(status string, seenCount int) int {
+	switch status {
+	case jargonCandidate:
+		return 30
+	case jargonRejected:
+		return 60
+	case jargonTentative:
+		return 90
+	case jargonConfirmed:
+		switch {
+		case seenCount >= 20:
+			return 365
+		case seenCount >= 6:
+			return 180
+		default:
+			return 90
+		}
+	default:
+		return 90
+	}
+}
+
+// PruneJargons 按熟悉度分档清理长期未出现的黑话词条，并按剩余有效寿命把单群有效词条数控制在上限内。
 func PruneJargons(ctx context.Context, db *sql.DB, now time.Time) (JargonPruneStats, error) {
 	var stats JargonPruneStats
 	err := storage.Write(db, func(tx *sql.Tx) error {
@@ -831,9 +853,12 @@ func PruneJargons(ctx context.Context, db *sql.DB, now time.Time) (JargonPruneSt
 			query string
 			args  []any
 		}{
-			{`DELETE FROM nyabot_jargon WHERE status=? AND last_seen_at<?`, []any{jargonCandidate, storage.Stamp(now.AddDate(0, 0, -30))}},
-			{`DELETE FROM nyabot_jargon WHERE status=? AND last_seen_at<?`, []any{jargonRejected, storage.Stamp(now.AddDate(0, 0, -60))}},
-			{`DELETE FROM nyabot_jargon WHERE status IN (?,?) AND last_seen_at<?`, []any{jargonTentative, jargonConfirmed, storage.Stamp(now.AddDate(0, 0, -180))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND last_seen_at<?`, []any{jargonCandidate, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonCandidate, 0)))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND last_seen_at<?`, []any{jargonRejected, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonRejected, 0)))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND last_seen_at<?`, []any{jargonTentative, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonTentative, 0)))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND seen_count<6 AND last_seen_at<?`, []any{jargonConfirmed, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonConfirmed, 1)))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND seen_count>=6 AND seen_count<20 AND last_seen_at<?`, []any{jargonConfirmed, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonConfirmed, 6)))}},
+			{`DELETE FROM nyabot_jargon WHERE status=? AND seen_count>=20 AND last_seen_at<?`, []any{jargonConfirmed, storage.Stamp(now.AddDate(0, 0, -jargonRetentionDays(jargonConfirmed, 20)))}},
 		}
 		for _, rule := range rules {
 			res, err := tx.ExecContext(ctx, rule.query, rule.args...)
@@ -866,19 +891,64 @@ func PruneJargons(ctx context.Context, db *sql.DB, now time.Time) (JargonPruneSt
 			return err
 		}
 		rows.Close()
+		type jargonKeep struct {
+			id        int64
+			seenCount int
+			deadline  time.Time
+		}
 		for _, gid := range over {
-			res, err := tx.ExecContext(ctx, `DELETE FROM nyabot_jargon WHERE id IN (
-				SELECT id FROM nyabot_jargon WHERE session_id=? AND status IN (?,?)
-				ORDER BY last_seen_at DESC, id DESC LIMIT -1 OFFSET ?)`,
-				gid, jargonTentative, jargonConfirmed, jargonMaxPerGroup)
+			cur, err := tx.QueryContext(ctx, `SELECT id, status, seen_count, cast(last_seen_at AS text)
+				FROM nyabot_jargon WHERE session_id=? AND status IN (?,?)`,
+				gid, jargonTentative, jargonConfirmed)
 			if err != nil {
 				return err
 			}
-			n, err := res.RowsAffected()
-			if err != nil {
+			var items []jargonKeep
+			for cur.Next() {
+				var id int64
+				var status, lastRaw string
+				var seenCount int
+				if err := cur.Scan(&id, &status, &seenCount, &lastRaw); err != nil {
+					cur.Close()
+					return err
+				}
+				lastSeen, err := storage.ParseTime(lastRaw)
+				if err != nil {
+					cur.Close()
+					return err
+				}
+				items = append(items, jargonKeep{
+					id:        id,
+					seenCount: seenCount,
+					deadline:  lastSeen.AddDate(0, 0, jargonRetentionDays(status, seenCount)),
+				})
+			}
+			if err := cur.Err(); err != nil {
+				cur.Close()
 				return err
 			}
-			stats.Capped += n
+			cur.Close()
+			if len(items) <= jargonMaxPerGroup {
+				continue
+			}
+			slices.SortFunc(items, func(a, b jargonKeep) int {
+				return cmp.Or(
+					b.deadline.Compare(a.deadline),
+					cmp.Compare(b.seenCount, a.seenCount),
+					cmp.Compare(b.id, a.id),
+				)
+			})
+			for _, drop := range items[jargonMaxPerGroup:] {
+				res, err := tx.ExecContext(ctx, `DELETE FROM nyabot_jargon WHERE id=?`, drop.id)
+				if err != nil {
+					return err
+				}
+				n, err := res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				stats.Capped += n
+			}
 		}
 		return nil
 	})

@@ -84,6 +84,8 @@ CREATE TABLE IF NOT EXISTS "nyabot_memories" (
     "importance" REAL NOT NULL,
     "date" INT NOT NULL,
     "expires_at" TIMESTAMP,
+    "last_recalled_at" TIMESTAMP,
+    "recall_count" INT NOT NULL DEFAULT 0,
     "created_at" TIMESTAMP NOT NULL,
     "updated_at" TIMESTAMP NOT NULL,
     "session_id" VARCHAR(255) NOT NULL REFERENCES "nyabot_sessions" ("id") ON DELETE CASCADE,

@@ -218,9 +218,9 @@ func (index *Index) save(ctx context.Context, items []candidate, batch []message
 				day = batch[len(batch)-1].Time
 			}
 			start := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local)
-			ttl := 180
+			ttl := 150
 			if item.category == "event" || item.category == "episode" {
-				ttl = 90
+				ttl = 60
 			}
 			expires := start.AddDate(0, 0, int(float64(ttl)*(1+item.importance))+1)
 			var blob []byte
