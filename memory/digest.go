@@ -147,7 +147,7 @@ func (index *Index) Maintain(ctx context.Context, model *llm.Client, bot string)
 		stats.NotesFailed = true
 		failures = append(failures, fmt.Errorf("群志: %w", err))
 	}
-	jargonStats, err := index.InferDueJargons(ctx, model, nil, 0)
+	jargonStats, err := index.InferDueJargons(ctx, model, bot, nil, 0)
 	stats.JargonInferred = jargonStats.Inferred
 	stats.JargonConfirmed = jargonStats.Confirmed
 	stats.JargonFailed = jargonStats.Failed

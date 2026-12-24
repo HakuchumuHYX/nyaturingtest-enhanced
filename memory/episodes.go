@@ -408,7 +408,7 @@ func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, no
 			return err
 		}
 		var err error
-		explained, err = recordJargonsTx(ctx, tx, index.Group, bot, batch, result.Get("jargons"))
+		explained, err = recordJargonsTx(ctx, tx, index.Group, bot, names, batch, result.Get("jargons"))
 		if err != nil {
 			return err
 		}
@@ -417,7 +417,7 @@ func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, no
 	if err != nil {
 		return err
 	}
-	if _, err := index.InferDueJargons(ctx, client, explained, 2); err != nil {
+	if _, err := index.InferDueJargons(ctx, client, bot, explained, 2); err != nil {
 		log.Warn().Err(err).Str("group", index.Group).Msg("黑话推断失败")
 	}
 	return nil

@@ -45,7 +45,6 @@ type jargonEntry struct {
 	Meaning   string
 	Status    string
 	SeenCount int
-	ASCII     bool
 }
 
 // JargonItem 是对外展示（WebConsole 只读 API）的黑话词条。
@@ -104,41 +103,54 @@ func validJargonTerm(term string) bool {
 	return hasNonDigit
 }
 
-func isASCIIBoundaryTerm(norm string) bool {
-	for i := range len(norm) {
-		if norm[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return norm != ""
-}
-
 func isASCIIAlphaNum(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
 }
 
-func containsJargonTerm(lowerText, norm string, ascii bool) bool {
-	if norm == "" || lowerText == "" {
-		return false
+// findJargonMatch 按词条首尾字节独立施加 ASCII 字母数字边界约束，避免中英混合词（如「打c」）误命中「打cs」。
+func findJargonMatch(lowerText, norm string, from int) (int, int, bool) {
+	if norm == "" || from >= len(lowerText) {
+		return 0, 0, false
 	}
-	if !ascii {
-		return strings.Contains(lowerText, norm)
-	}
-	for pos := 0; pos < len(lowerText); {
+	leftBound := isASCIIAlphaNum(norm[0])
+	rightBound := isASCIIAlphaNum(norm[len(norm)-1])
+	for pos := from; pos < len(lowerText); {
 		idx := strings.Index(lowerText[pos:], norm)
 		if idx < 0 {
-			return false
+			return 0, 0, false
 		}
 		start := pos + idx
 		end := start + len(norm)
-		leftOK := start == 0 || !isASCIIAlphaNum(lowerText[start-1])
-		rightOK := end == len(lowerText) || !isASCIIAlphaNum(lowerText[end])
+		leftOK := !leftBound || start == 0 || !isASCIIAlphaNum(lowerText[start-1])
+		rightOK := !rightBound || end == len(lowerText) || !isASCIIAlphaNum(lowerText[end])
 		if leftOK && rightOK {
-			return true
+			return start, end, true
 		}
 		pos = start + 1
 	}
-	return false
+	return 0, 0, false
+}
+
+func containsJargonTerm(lowerText, norm string) bool {
+	_, _, ok := findJargonMatch(lowerText, norm, 0)
+	return ok
+}
+
+// maskJargonMatches 把所有命中区间替换为换行符，既阻止短词在同一位置重复命中，又不让左右字符粘连。
+func maskJargonMatches(buf []byte, norm string) bool {
+	matched := false
+	pos := 0
+	for {
+		start, end, ok := findJargonMatch(string(buf), norm, pos)
+		if !ok {
+			return matched
+		}
+		for i := start; i < end; i++ {
+			buf[i] = '\n'
+		}
+		matched = true
+		pos = end
+	}
 }
 
 // stripNoiseMarkers 去掉方括号媒体/动作噪声，保留图片/表情包描述与卡片/转发摘要；
@@ -301,7 +313,6 @@ func (index *Index) loadJargons() ([]jargonEntry, error) {
 		if err := rows.Scan(&e.Term, &e.Norm, &e.Meaning, &e.Status, &e.SeenCount); err != nil {
 			return nil, err
 		}
-		e.ASCII = isASCIIBoundaryTerm(e.Norm)
 		entries = append(entries, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -346,10 +357,11 @@ func (index *Index) MatchJargon(previous, unread []messages.Message) ([]string, 
 	if strings.TrimSpace(lower) == "" {
 		return []string{}, nil
 	}
+	remaining := []byte(lower)
 	hits := []string{}
 	terms := []string{}
 	for _, e := range entries {
-		if containsJargonTerm(lower, e.Norm, e.ASCII) {
+		if maskJargonMatches(remaining, e.Norm) {
 			hits = append(hits, fmt.Sprintf("「%s」：%s", e.Term, e.Meaning))
 			terms = append(terms, e.Term)
 			if len(hits) >= jargonMaxHits {
@@ -373,13 +385,12 @@ type jargonRow struct {
 	contexts   []string
 	firstSeen  time.Time
 	lastSeen   time.Time
-	ascii      bool
 	isNew      bool
 	dirty      bool
 }
 
 // recordJargonsTx 在分段整理事务中写入新提名候选，并对本批群友消息做确定性计数与上下文采集。
-func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch []messages.Message, raw gjson.Result) ([]string, error) {
+func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names map[string]string, batch []messages.Message, raw gjson.Result) ([]string, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id, term, norm_term, status, seen_count, inferred_at_count, contexts,
 		cast(first_seen_at AS text), cast(last_seen_at AS text)
 		FROM nyabot_jargon WHERE session_id=?`, group)
@@ -405,7 +416,6 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 			rows.Close()
 			return nil, err
 		}
-		r.ascii = isASCIIBoundaryTerm(r.norm)
 		byNorm[r.norm] = &r
 	}
 	if err := rows.Err(); err != nil {
@@ -413,6 +423,23 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 		return nil, err
 	}
 	rows.Close()
+
+	blocked := map[string]bool{}
+	if normBot := normalizeJargonTerm(bot); normBot != "" {
+		blocked[normBot] = true
+	}
+	for _, name := range names {
+		if norm := normalizeJargonTerm(name); norm != "" {
+			blocked[norm] = true
+		}
+	}
+	for _, m := range batch {
+		if !m.Action() && m.User != messages.GroupBot {
+			if norm := normalizeJargonTerm(m.Name); norm != "" {
+				blocked[norm] = true
+			}
+		}
+	}
 
 	explainedSet := map[string]bool{}
 	if raw.IsArray() {
@@ -427,14 +454,13 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 				continue
 			}
 			norm := normalizeJargonTerm(term)
-			if seenNominated[norm] {
+			if seenNominated[norm] || blocked[norm] {
 				continue
 			}
 			src := sources(v, batch)
 			if len(src) == 0 {
 				continue
 			}
-			ascii := isASCIIBoundaryTerm(norm)
 			var matchedAt time.Time
 			found := false
 			for _, m := range src {
@@ -442,7 +468,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 					continue
 				}
 				lower := strings.ToLower(stripNoiseMarkers(m.Content, false))
-				if containsJargonTerm(lower, norm, ascii) {
+				if containsJargonTerm(lower, norm) {
 					found = true
 					if matchedAt.IsZero() || m.Time.Before(matchedAt) {
 						matchedAt = m.Time
@@ -471,7 +497,6 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 				seenCount: 0,
 				firstSeen: matchedAt,
 				lastSeen:  matchedAt,
-				ascii:     ascii,
 				isNew:     true,
 				dirty:     true,
 			}
@@ -496,7 +521,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, batch [
 			if r.status == jargonRejected && !explainedSet[r.norm] {
 				continue
 			}
-			if !containsJargonTerm(lower, r.norm, r.ascii) {
+			if !containsJargonTerm(lower, r.norm) {
 				continue
 			}
 			if !snippetReady {
@@ -576,7 +601,7 @@ type dueJargon struct {
 
 // InferDueJargons 对本群跨越阈值阶梯或被群友明示解释的词条执行三步对比推断（含可选联网补缺）。
 // limit <= 0 表示不限制条数（用于每日维护兜底）。
-func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, priority []string, limit int) (JargonInferStats, error) {
+func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, bot string, priority []string, limit int) (JargonInferStats, error) {
 	var stats JargonInferStats
 	prioritySet := make(map[string]bool, len(priority))
 	for _, norm := range priority {
@@ -640,7 +665,7 @@ func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, pri
 			failures = append(failures, err)
 			break
 		}
-		newStatus, updated, err := index.inferOneJargon(ctx, client, item)
+		newStatus, updated, err := index.inferOneJargon(ctx, client, bot, item)
 		if err != nil {
 			stats.Failed++
 			failures = append(failures, fmt.Errorf("黑话 %s: %w", item.term, err))
@@ -663,22 +688,30 @@ func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, pri
 	return stats, errors.Join(failures...)
 }
 
-func (index *Index) inferOneJargon(ctx context.Context, client *llm.Client, item dueJargon) (string, bool, error) {
+func (index *Index) inferOneJargon(ctx context.Context, client *llm.Client, bot string, item dueJargon) (string, bool, error) {
 	ctxLines := make([]string, len(item.contexts))
 	for i, line := range item.contexts {
 		ctxLines[i] = "- " + line
 	}
 	ctxText := strings.Join(ctxLines, "\n")
 
-	// 步骤 1：结合群聊上下文推断含义。
+	// 步骤 1：结合群聊上下文推断含义，并直接排除群友称呼、群名与角色自身。
 	step1Prompt := prompts.Render(prompts.JargonInferContext, map[string]string{
 		"term":        item.term,
+		"bot_name":    cmp.Or(bot, "(未知)"),
 		"old_meaning": cmp.Or(item.meaning, "(无)"),
 		"contexts":    ctxText,
 	})
 	step1, err := client.Generate(ctx, index.Group, prompts.JsonSystemPrompt, step1Prompt)
 	if err != nil {
 		return item.status, false, err
+	}
+	if step1.Get("exclude").Bool() {
+		if err := index.updateJargonState(ctx, item.id, jargonRejected, "", item.seenCount, item.webChecked); err != nil {
+			return item.status, false, err
+		}
+		log.Info().Str("group", index.Group).Str("term", item.term).Str("status", jargonRejected).Str("via", "exclude").Int("seen", item.seenCount).Msg("jargon_infer")
+		return jargonRejected, true, nil
 	}
 	ctxMeaning := strings.TrimSpace(step1.Get("meaning").Str)
 	noInfo := step1.Get("no_info").Bool() || ctxMeaning == ""
@@ -730,14 +763,23 @@ func (index *Index) inferOneJargon(ctx context.Context, client *llm.Client, item
 }
 
 func (index *Index) inferJargonWebFallback(ctx context.Context, client *llm.Client, item dueJargon, ctxText string) (string, bool, error) {
+	maxThreshold := jargonThresholds[len(jargonThresholds)-1]
+	finishNoInfo := func(webChecked bool, via string) (string, bool, error) {
+		status, meaning, updated := item.status, item.meaning, false
+		if webChecked && status == jargonCandidate && item.seenCount >= maxThreshold {
+			status, meaning, updated, via = jargonRejected, "", true, "exhausted"
+		}
+		if err := index.updateJargonState(ctx, item.id, status, meaning, item.seenCount, webChecked); err != nil {
+			return item.status, false, err
+		}
+		log.Info().Str("group", index.Group).Str("term", item.term).Str("status", status).Str("via", via).Int("seen", item.seenCount).Msg("jargon_infer")
+		return status, updated, nil
+	}
+
 	canWeb := item.status == jargonCandidate && !item.webChecked && item.seenCount >= 2 &&
 		index.Config != nil && index.Config.Search.Key != "" && index.HTTP != nil
 	if !canWeb {
-		if err := index.updateJargonState(ctx, item.id, item.status, item.meaning, item.seenCount, item.webChecked); err != nil {
-			return item.status, false, err
-		}
-		log.Info().Str("group", index.Group).Str("term", item.term).Str("status", item.status).Str("via", "no_info").Int("seen", item.seenCount).Msg("jargon_infer")
-		return item.status, false, nil
+		return finishNoInfo(item.webChecked, "no_info")
 	}
 
 	lines, err := external.Search(ctx, index.Store, index.Group, index.HTTP, index.Config.Search, item.term+" 什么意思 梗 黑话", "")
@@ -749,11 +791,7 @@ func (index *Index) inferJargonWebFallback(ctx context.Context, client *llm.Clie
 		return item.status, false, nil
 	}
 	if len(lines) == 0 {
-		if err := index.updateJargonState(ctx, item.id, item.status, item.meaning, item.seenCount, true); err != nil {
-			return item.status, false, err
-		}
-		log.Info().Str("group", index.Group).Str("term", item.term).Str("status", item.status).Str("via", "web_empty").Int("seen", item.seenCount).Msg("jargon_infer")
-		return item.status, false, nil
+		return finishNoInfo(true, "web_empty")
 	}
 
 	pickPrompt := prompts.Render(prompts.JargonWebPick, map[string]string{
@@ -773,11 +811,7 @@ func (index *Index) inferJargonWebFallback(ctx context.Context, client *llm.Clie
 		log.Info().Str("group", index.Group).Str("term", item.term).Str("status", jargonTentative).Str("via", "web_pick").Int("seen", item.seenCount).Msg("jargon_infer")
 		return jargonTentative, true, nil
 	}
-	if err := index.updateJargonState(ctx, item.id, item.status, item.meaning, item.seenCount, true); err != nil {
-		return item.status, false, err
-	}
-	log.Info().Str("group", index.Group).Str("term", item.term).Str("status", item.status).Str("via", "web_miss").Int("seen", item.seenCount).Msg("jargon_infer")
-	return item.status, false, nil
+	return finishNoInfo(true, "web_miss")
 }
 
 func (index *Index) updateJargonState(ctx context.Context, id int64, status, meaning string, seenCount int, webChecked bool) error {
