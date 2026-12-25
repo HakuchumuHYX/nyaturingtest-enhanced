@@ -320,6 +320,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 				}
 			case "group_decrease":
 				if sub == "kick_me" {
+					p.disableGroup(group, "收到被移出群聊通知")
 					return
 				}
 				m.Content = "[退群了]"
@@ -766,13 +767,9 @@ func (p *Plugin) command(ctx *zero.Ctx, group, cmd, rest string) (string, error)
 	}
 	switch action {
 	case "disable":
-		if _, err := p.DB.Exec(`DELETE FROM nyabot_enabled_groups WHERE group_id=?`, group); err != nil {
+		if err := p.disableLocked(group, s); err != nil {
 			return "", err
 		}
-		p.mu.Lock()
-		delete(p.sessions, group)
-		p.mu.Unlock()
-		s.Stop()
 		return "Autochat 已在本群禁用", nil
 	case "reset":
 		ctx.Send("即将重置，会先执行一次数据备份...")

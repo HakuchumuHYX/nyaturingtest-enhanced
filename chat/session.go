@@ -189,6 +189,9 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 	return s
 }
 
+// Cancel 非阻塞地取消该群会话上下文，用于发送协程内提前中止后续发言。
+func (s *Session) Cancel() { s.cancel() }
+
 // Stop 停止该群 worker 并等待在途后台任务退出。
 func (s *Session) Stop() {
 	s.cancel()

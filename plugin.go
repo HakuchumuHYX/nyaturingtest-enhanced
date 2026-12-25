@@ -3,12 +3,14 @@
 package nyaturingtest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,7 +76,6 @@ func Start(parent context.Context) (*Plugin, error) {
 		Store:      store,
 		DB:         db,
 		Settings:   cfg,
-		Send:       send,
 		HTTP:       client,
 		Chat:       llm.New(db, client, "chat", cfg.Chat),
 		Feedback:   llm.New(db, client, "feedback", cfg.Feedback),
@@ -91,6 +92,7 @@ func Start(parent context.Context) (*Plugin, error) {
 		sessions: make(map[string]*chat.Session),
 		started:  time.Now(),
 	}
+	rt.Send = p.send
 	rt.Timeline.Wake = p.wakePreset
 	rt.Timeline.Context = ctx
 	if err := p.load(); err != nil {
@@ -268,7 +270,61 @@ func (p *Plugin) Close() {
 	}
 }
 
-func send(ctx context.Context, self int64, group, content, target string, media images.Media) (string, error) {
+func (p *Plugin) disableLocked(group string, s *chat.Session) error {
+	if _, err := p.DB.Exec(`DELETE FROM nyabot_enabled_groups WHERE group_id=?`, group); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	delete(p.sessions, group)
+	p.mu.Unlock()
+	s.Stop()
+	return nil
+}
+
+func (p *Plugin) disableGroup(group, reason string) {
+	p.adminMu.Lock()
+	defer p.adminMu.Unlock()
+	if p.ctx.Err() != nil {
+		return
+	}
+	p.mu.RLock()
+	s := p.sessions[group]
+	p.mu.RUnlock()
+	if s == nil {
+		return
+	}
+	if err := p.disableLocked(group, s); err != nil {
+		p.Store.Warningf("自动关闭群 %s Autochat 失败: %v", group, err)
+		return
+	}
+	p.Store.Warningf("群 %s %s，已自动关闭该群 Autochat（历史数据已保留）", group, reason)
+}
+
+func (p *Plugin) disableGroupAsync(group, reason string) {
+	p.mu.RLock()
+	if p.ctx.Err() != nil {
+		p.mu.RUnlock()
+		return
+	}
+	s := p.sessions[group]
+	if s == nil {
+		p.mu.RUnlock()
+		return
+	}
+	s.Cancel()
+	p.handlers.Add(1)
+	p.mu.RUnlock()
+	go func() {
+		defer p.handlers.Done()
+		p.disableGroup(group, reason)
+	}()
+}
+
+func removedFromGroup(response zero.APIResponse) bool {
+	return strings.Contains(response.Message+" "+response.Wording, "已被移出该群")
+}
+
+func (p *Plugin) send(ctx context.Context, self int64, group, content, target string, media images.Media) (string, error) {
 	bot := getBot(self)
 	if bot == nil {
 		return "", fmt.Errorf("OneBot 已离线")
@@ -296,6 +352,12 @@ func send(ctx context.Context, self int64, group, content, target string, media 
 	response := bot.CallActionWithContext(deadline, "send_group_msg", zero.Params{"group_id": id, "message": segments})
 	msgID := response.Data.Get("message_id").String()
 	if response.RetCode != 0 || msgID == "" {
+		if removedFromGroup(response) {
+			p.disableGroupAsync(group, "发送消息被拒（已被移出该群）")
+		}
+		if detail := cmp.Or(strings.TrimSpace(response.Wording), strings.TrimSpace(response.Message)); detail != "" {
+			return "", fmt.Errorf("send_group_msg 失败 retcode=%d: %s", response.RetCode, detail)
+		}
 		return "", fmt.Errorf("send_group_msg 失败 retcode=%d", response.RetCode)
 	}
 	return msgID, nil
