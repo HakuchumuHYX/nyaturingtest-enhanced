@@ -63,17 +63,17 @@ func (m Message) WithoutMarkers() Message {
 
 // Message 是插件内部流转和入库的统一消息结构。
 type Message struct {
-	ForwardID, ReactionID, ReactionEmoji     string
-	Reactors                                 []string
-	Pictures                                 []Picture
-	CaptionDone                              chan struct{}
-	ID, User, Name                           string
-	Content, OwnText                         string
-	Time                                     time.Time
-	ToMe, Poke, Notice, Forward, Substantive bool
-	ReactionOwn                              bool
-	Mentions                                 map[string]string
-	ReplyID                                  string
+	ForwardID, ReactionID, ReactionEmoji                  string
+	Reactors                                              []string
+	Pictures                                              []Picture
+	CaptionDone                                           chan struct{}
+	ID, User, Name                                        string
+	Content, OwnText                                      string
+	Time                                                  time.Time
+	ToMe, Poke, Notice, Forward, Substantive, OnlySticker bool
+	ReactionOwn                                           bool
+	Mentions                                              map[string]string
+	ReplyID                                               string
 }
 
 // EnsureID 在缺少消息 ID 时生成随机 UUID。
@@ -262,6 +262,7 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 		}
 	}
 	var body, own, words strings.Builder
+	hasSticker, hasOther := false, false
 	for i, seg := range segments {
 		if i == ignored {
 			continue
@@ -315,12 +316,18 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 				m.Mentions[id] = name
 			}
 			text = " @" + name + " "
+			hasOther = true
 		case "image":
 			if text == "" {
 				text = m.AddPicture(data, false)
-				if data.Get("sub_type").Int() != 1 {
+				if data.Get("sub_type").Int() == 1 {
+					hasSticker = true
+				} else {
 					words.WriteString(text)
+					hasOther = true
 				}
+			} else {
+				hasOther = true
 			}
 		case "forward":
 			if !m.Forward {
@@ -328,14 +335,23 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 				m.Forward = m.ForwardID != ""
 			}
 			words.WriteString(text)
+			hasOther = true
 		case "text", "json", "file":
 			words.WriteString(text)
+			if strings.TrimSpace(text) != "" {
+				hasOther = true
+			}
+		default:
+			if strings.TrimSpace(text) != "" {
+				hasOther = true
+			}
 		}
 		body.WriteString(text)
 		own.WriteString(text)
 	}
 	m.Content = strings.TrimSpace(body.String())
 	m.OwnText = strings.TrimSpace(own.String())
+	m.OnlySticker = hasSticker && !hasOther
 	text := strings.TrimSpace(words.String())
 	m.Substantive = m.User != GroupBot && utf8.RuneCountInString(text) >= 4 && strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0
 	return m

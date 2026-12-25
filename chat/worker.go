@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -113,7 +114,6 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 	}
 	fields["is_relevant"] = relevant
 	args := map[string]string{}
-	args["react"] = s.facesPrompt(self)
 	if s.Settings.Search.Key != "" {
 		args["web_query_requirement"] = prompts.WebQueryRequirement
 	}
@@ -321,6 +321,28 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 		}
 		fields["missed"] = append(missed, line)
 	}
+	var reactCh chan gjson.Result
+	reactCtx, cancelReact := context.WithCancel(s.ctx)
+	defer cancelReact()
+	if s.hasReactCandidate(unread, now) {
+		reactPrompt, err := s.buildReactPrompt(self, state, fields, initialProfiles)
+		if err != nil {
+			s.Store.Warningf("生成贴表情提示失败: %v", err)
+		} else if reactPrompt != "" {
+			reactCh = make(chan gjson.Result, 1)
+			go func() {
+				res, err := s.Chat.Generate(reactCtx, s.ID, prompts.ReactSystemPrompt, reactPrompt)
+				if err != nil {
+					if reactCtx.Err() == nil {
+						log.Warn().Err(err).Msg("请求贴表情失败")
+					}
+					reactCh <- gjson.Result{}
+					return
+				}
+				reactCh <- res
+			}()
+		}
+	}
 	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
 		if errors.Is(err, errAway) || s.ctx.Err() != nil {
@@ -331,6 +353,10 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 		if !errors.As(err, &callErr) {
 			return turnContext{}, false, 180 * time.Second
 		}
+	}
+	var reactResult gjson.Result
+	if reactCh != nil {
+		reactResult = <-reactCh
 	}
 	s.refreshMessages(nil, unread, -1)
 	valid, err := s.apply(unread, feedback, false, glancing)
@@ -364,7 +390,7 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 	muted := time.Now().Before(s.mutedUntil)
 	speak = speak && !muted
 	s.mu.Unlock()
-	actions := s.resolveActions(self, unread, feedback)
+	actions := s.resolveActions(self, unread, feedback, reactResult, time.Now())
 	var focusText string
 	if focus >= 0 {
 		focusText = unread[focus].Name + ": " + prompts.Prefix(unread[focus].Content, 100)
@@ -374,8 +400,9 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 		muted,speak,focus,react,poke) VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''),NULLIF(?,''))`,
 		time.Now().UnixMilli(), s.ID, trigger, count, willing, threshold, selfShare, muted, speak, focusText, actions.react, actions.poke)
 	log.Info().Str("group", s.ID).Str("trigger", trigger).Int("unread", count).Interface("willing", willing).Float64("threshold", threshold).Float64("self_share", selfShare).Bool("muted", muted).Bool("speak", speak).Msg("speak_decision")
+	s.sendReact(self, actions)
 	if !speak {
-		s.actions(self, actions)
+		s.sendPoke(self, actions)
 		if !valid {
 			return turnContext{}, false, 180 * time.Second
 		}
@@ -502,7 +529,7 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	s.actions(self, turn.actions)
+	s.sendPoke(self, turn.actions)
 	if err != nil || !answer.Get("reply").IsArray() || s.ctx.Err() != nil {
 		return
 	}

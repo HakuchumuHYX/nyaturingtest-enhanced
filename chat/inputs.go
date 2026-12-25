@@ -99,10 +99,17 @@ func groupHeat(history []messages.Message, bot string, now time.Time) string {
 	names := map[string]string{}
 	var order []string
 	last := ""
-	own, others, turns := 0, 0, 0
+	own, others, turns, reacts := 0, 0, 0, 0
 	speaking := false
 	for _, m := range history {
-		if m.Action() || !m.Time.After(now.Add(-15*time.Minute)) {
+		if !m.Time.After(now.Add(-15 * time.Minute)) {
+			continue
+		}
+		if m.Name == bot && m.ReactionID != "" {
+			reacts++
+			continue
+		}
+		if m.Action() {
 			continue
 		}
 		if m.Name != bot {
@@ -128,17 +135,21 @@ func groupHeat(history []messages.Message, bot string, now time.Time) string {
 	}
 	heat := fmt.Sprintf("近15分钟群友 %d 条、%d 人在说话", others, len(speakers))
 	if own == 0 {
-		return heat + "；你一句没说"
-	}
-	heat += fmt.Sprintf("；你开口 %d 次、共 %d 条", turns, own)
-	top := ""
-	for _, id := range order {
-		if partners[id] > partners[top] {
-			top = id
+		heat += "；你一句没说"
+	} else {
+		heat += fmt.Sprintf("；你开口 %d 次、共 %d 条", turns, own)
+		top := ""
+		for _, id := range order {
+			if partners[id] > partners[top] {
+				top = id
+			}
+		}
+		if partners[top] >= 2 {
+			heat += fmt.Sprintf("，其中 %d 次是在接 %s 的话", partners[top], names[top])
 		}
 	}
-	if partners[top] >= 2 {
-		heat += fmt.Sprintf("，其中 %d 次是在接 %s 的话", partners[top], names[top])
+	if reacts > 0 {
+		heat += fmt.Sprintf("；贴了 %d 次表情", reacts)
 	}
 	return heat
 }
@@ -197,6 +208,7 @@ func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
 }
 
 type promptMessage struct {
+	Index   *int   `json:"index,omitempty"`
 	Time    string `json:"time,omitempty"`
 	ID      string `json:"id,omitempty"`
 	Name    string `json:"name"`
@@ -240,7 +252,7 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 	newMsgs := []promptMessage{}
 	speakers := []speaker{}
 	for i, m := range unread {
-		newMsgs = append(newMsgs, promptMessage{Time: m.Time.Format("15:04"), ID: m.User, Name: m.Name, Content: m.Content})
+		newMsgs = append(newMsgs, promptMessage{Index: new(i), Time: m.Time.Format("15:04"), ID: m.User, Name: m.Name, Content: m.Content})
 		speakers = append(speakers, speaker{i, m.User, m.Name, m.Mentions})
 	}
 	s.mu.Lock()

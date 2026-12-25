@@ -18,6 +18,8 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
+const reactMaxAge = 15 * time.Minute
+
 func (s *Session) facesPrompt(self int64) string {
 	s.faces.Lock()
 	defer s.faces.Unlock()
@@ -72,10 +74,11 @@ func (s *Session) facesPrompt(self int64) string {
 			s.faceIDs[alias] = id
 		}
 	}
-	if len(small) > 0 {
-		s.reactionPrompt = prompts.Render(prompts.ReactRequirement, map[string]string{
-			"small": strings.Join(small, "、"), "big": strings.Join(big, "、"), "emojis": strings.Join(emoji, ""),
-		})
+	if faces := slices.Concat(small, big); len(faces) > 0 {
+		s.reactionPrompt = "- QQ 表情：" + strings.Join(faces, "、")
+		if len(emoji) > 0 {
+			s.reactionPrompt += "\n- emoji：" + strings.Join(emoji, "")
+		}
 	}
 	return s.reactionPrompt
 }
@@ -295,21 +298,89 @@ type turnActions struct {
 	emojiID, react, poke string
 }
 
+// reactTargetID 检查消息是否可作为贴表情目标，满足条件时返回平台消息 ID。
+func (s *Session) reactTargetID(m messages.Message, now time.Time) int64 {
+	if m.User == messages.GroupBot || m.Name == s.Role.Name || m.ReactionOwn || m.OnlySticker {
+		return 0
+	}
+	if !m.Time.IsZero() && now.Sub(m.Time) > reactMaxAge {
+		return 0
+	}
+	target := cmp.Or(m.ReactionID, m.PlatformID())
+	id, err := strconv.ParseInt(target, 10, 64)
+	if err != nil || id == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.recalled[m.ID] != "" || (m.ReactionID != "" && s.recalled[m.ReactionID] != "") {
+		return 0
+	}
+	recent := s.history[max(0, len(s.history)-60):]
+	for _, h := range recent {
+		if h.Name == s.Role.Name && h.ReactionID == target {
+			return 0
+		}
+	}
+	return id
+}
+
+func (s *Session) hasReactCandidate(batch []messages.Message, now time.Time) bool {
+	for _, m := range batch {
+		if s.reactTargetID(m, now) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// buildReactPrompt 构造独立贴表情例程的轻上下文提示词，不与 Feedback 共享可变字段。
+func (s *Session) buildReactPrompt(self int64, state storage.State, fields map[string]any, profiles []profile) (string, error) {
+	faces := s.facesPrompt(self)
+	if faces == "" {
+		return "", nil
+	}
+	members := make([]profile, len(profiles))
+	for i, p := range profiles {
+		members[i] = profile{
+			Name:     p.Name,
+			Relation: prompts.RelationForModel[relation(*p.Affinity)],
+			Summary:  p.Summary,
+			Days:     p.Days,
+		}
+	}
+	reactFields := map[string]any{
+		"bot_name":         fields["bot_name"],
+		"self_life":        fields["self_life"],
+		"self_in_group":    fields["self_in_group"],
+		"jargon":           fields["jargon"],
+		"related_profiles": members,
+		"mood":             Mood(state, false),
+		"group_heat":       fields["group_heat"],
+		"recent_msgs":      fields["recent_msgs"],
+		"new_msgs":         fields["new_msgs"],
+		"time_info":        fields["time_info"],
+	}
+	return prompts.Dynamic(prompts.React, prompts.ReactFields, reactFields, map[string]string{"faces": faces})
+}
+
 // 决策时解析一次目标，发送时再检查会话和禁言。
-func (s *Session) resolveActions(self int64, batch []messages.Message, feedback gjson.Result) turnActions {
+func (s *Session) resolveActions(self int64, batch []messages.Message, feedback, react gjson.Result, now time.Time) turnActions {
 	var actions turnActions
-	if i := messageIndex(feedback.Get("react.index"), batch); i >= 0 {
+	if i := messageIndex(react.Get("react.index"), batch); i >= 0 {
 		m := batch[i]
-		name := strings.TrimPrefix(strings.Trim(feedback.Get("react.emoji").Str, "[]/ "), "表情:")
-		// 去掉 emoji 变体选择符 U+FE0F，便于匹配 faceIDs。
-		name = strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "\ufe0f", "")
-		s.faces.Lock()
-		emoji := s.faceIDs[name]
-		canonical := cmp.Or(s.faceNames[emoji], name)
-		s.faces.Unlock()
-		if emoji != "" && m.User != messages.GroupBot && m.Name != s.Role.Name && !m.ReactionOwn {
-			id, err := strconv.ParseInt(cmp.Or(m.ReactionID, m.PlatformID()), 10, 64)
-			if err == nil && id != 0 {
+		if id := s.reactTargetID(m, now); id != 0 {
+			name := strings.TrimPrefix(strings.Trim(react.Get("react.emoji").Str, "[]/ "), "表情:")
+			// 去掉 emoji 变体选择符 U+FE0F，便于匹配 faceIDs。
+			name = strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(name, "表情：")), "\ufe0f", "")
+			s.faces.Lock()
+			emoji := s.faceIDs[name]
+			if emoji == "" && m.ReactionID != "" && m.ReactionEmoji != "" && name == messages.FaceName(m.ReactionEmoji, s.faceNames) {
+				emoji = m.ReactionEmoji
+			}
+			canonical := cmp.Or(messages.FaceName(emoji, s.faceNames), name)
+			s.faces.Unlock()
+			if emoji != "" {
 				actions.messageID, actions.emojiID, actions.react = id, emoji, canonical
 			}
 		}
@@ -332,13 +403,15 @@ func (s *Session) resolveActions(self int64, batch []messages.Message, feedback 
 	return actions
 }
 
-// actions 执行本轮决策中的贴表情和戳一戳，发送前再次确认会话状态。
-func (s *Session) actions(self int64, a turnActions) {
+func (s *Session) sendReact(self int64, a turnActions) {
 	if a.messageID != 0 && s.canSend() {
 		if _, err := s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": a.messageID, "emoji_id": a.emojiID, "set": true}); err != nil {
 			s.Store.Warningf("贴表情失败: %v", err)
 		}
 	}
+}
+
+func (s *Session) sendPoke(self int64, a turnActions) {
 	if a.pokeID != 0 && s.canSend() {
 		gid, err := s.groupID()
 		if err != nil {
