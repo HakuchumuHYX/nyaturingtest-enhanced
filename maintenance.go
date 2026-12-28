@@ -70,7 +70,7 @@ func (p *Plugin) maintain() {
 	forgotten := remove(`DELETE FROM nyabot_threads WHERE forget_at<=?`)
 	jargonPruned, err := memory.PruneJargons(p.ctx, p.DB, time.Now())
 	record(err)
-	index := memory.Index{Store: p.Store, DB: p.DB, HTTP: p.HTTP, Config: p.Settings}
+	index := memory.Index{Store: p.Store, DB: p.DB, HTTP: p.HTTP, Searcher: p.Searcher, Config: p.Settings}
 	var filled, pending int
 	record(index.Fill(p.ctx, &filled))
 	record(p.DB.QueryRowContext(p.ctx, `SELECT count(*) FROM nyabot_memories WHERE embedding IS NULL`).Scan(&pending))

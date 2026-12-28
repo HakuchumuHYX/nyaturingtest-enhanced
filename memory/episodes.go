@@ -16,7 +16,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -132,12 +132,12 @@ func candidates(raw gjson.Result, batch []messages.Message, bot string, refs, kn
 			if c.speaker != "" && c.speaker != c.subject {
 				c.participants = append(c.participants, c.speaker)
 			}
-			c.confidence = llm.Score(v.Get("confidence"), .7)
+			c.confidence = clients.Score(v.Get("confidence"), .7)
 			if c.confidence < .6 {
 				continue
 			}
 		}
-		c.importance = llm.Score(v.Get("importance"), c.importance)
+		c.importance = clients.Score(v.Get("importance"), c.importance)
 		key := [3]string{content, c.subject, c.category}
 		if seen[key] {
 			continue
@@ -296,7 +296,7 @@ func (index *Index) memberProfiles(ctx context.Context, batch []messages.Message
 }
 
 // Digest 按 episodes_until 分批整理新消息为事实碎片、共同经历和待办事项，并推进整理进度。
-func (index *Index) Digest(ctx context.Context, client *llm.Client, bot, notes string) error {
+func (index *Index) Digest(ctx context.Context, client *clients.Client, bot, notes string) error {
 	var after string
 	if err := index.DB.QueryRowContext(ctx, `SELECT coalesce(episodes_until,'') FROM nyabot_sessions WHERE id=?`, index.Group).Scan(&after); err != nil {
 		return err
@@ -364,7 +364,7 @@ func (index *Index) latestNames(ctx context.Context) (map[string]string, error) 
 	return names, rows.Err()
 }
 
-func (index *Index) digestBatch(ctx context.Context, client *llm.Client, bot, notes string, batch []messages.Message, advance func(*sql.Tx) error) error {
+func (index *Index) digestBatch(ctx context.Context, client *clients.Client, bot, notes string, batch []messages.Message, advance func(*sql.Tx) error) error {
 	var payload []episodeMessage
 	for i, m := range batch {
 		payload = append(payload, episodeMessage{Index: i, Name: m.Name, User: m.User, Time: m.Time.Format("01-02 15:04"), Content: prompts.Limit(m.Content, 300)})

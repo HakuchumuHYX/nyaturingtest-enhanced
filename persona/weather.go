@@ -1,4 +1,4 @@
-package external
+package persona
 
 import (
 	"context"
@@ -8,12 +8,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
-
-	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 var weatherCodes = map[int64]string{
@@ -29,21 +26,19 @@ type forecast struct {
 	until time.Time
 }
 
-var weatherCache sync.Map
-
 // Weather 返回状态片段所在城市的当前天气和今明两天预报；缺少城市或查询失败返回空串。
-func Weather(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result) string {
-	return WeatherOn(ctx, store, client, segment, "")
+func (t *Timeline) Weather(ctx context.Context, segment gjson.Result) string {
+	return t.WeatherOn(ctx, segment, "")
 }
 
 // WeatherOn 查询指定历史或未来日期（YYYY-MM-DD）的天气；day 为空时返回当前天气和今明预报。
-func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client, segment gjson.Result, day string) string {
+func (t *Timeline) WeatherOn(ctx context.Context, segment gjson.Result, day string) string {
 	city := segment.Get("city").Str
 	if city == "" {
 		return ""
 	}
 	coords := fmt.Sprintf("latitude=%.1f&longitude=%.1f", segment.Get("lat").Float(), segment.Get("lon").Float())
-	cached, ok := weatherCache.Load(coords)
+	cached, ok := t.weatherCache.Load(coords)
 	var data gjson.Result
 	if ok && time.Now().Before(cached.(forecast).until) {
 		data = cached.(forecast).data
@@ -54,30 +49,30 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 			"&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max&timezone=auto&past_days=1&forecast_days=2"
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			store.Warningf("天气服务请求失败: %v", err)
+			t.Client.Store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
-		resp, err := client.Do(req)
+		resp, err := t.HTTP.Do(req)
 		if err != nil {
-			store.Warningf("天气服务请求失败: %v", err)
+			t.Client.Store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != 200 {
-			store.Warningf("天气服务 HTTP %d", resp.StatusCode)
+			t.Client.Store.Warningf("天气服务 HTTP %d", resp.StatusCode)
 			return ""
 		}
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {
-			store.Warningf("天气服务请求失败: %v", err)
+			t.Client.Store.Warningf("天气服务请求失败: %v", err)
 			return ""
 		}
 		if !gjson.ValidBytes(raw) {
-			store.Warningf("天气服务响应不是合法 JSON")
+			t.Client.Store.Warningf("天气服务响应不是合法 JSON")
 			return ""
 		}
 		data = gjson.ParseBytes(raw)
-		weatherCache.Store(coords, forecast{data, time.Now().Add(30 * time.Minute)})
+		t.weatherCache.Store(coords, forecast{data, time.Now().Add(30 * time.Minute)})
 	}
 	daily := data.Get("daily")
 	forecastFor := func(date string) string {
@@ -89,7 +84,7 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 			low, high, code := daily.Get("temperature_2m_min"+index), daily.Get("temperature_2m_max"+index), daily.Get("weather_code"+index)
 			if low.Type != gjson.Number || high.Type != gjson.Number || code.Type != gjson.Number {
 				if day != "" {
-					store.Warningf("指定日期天气字段无效: %s", date)
+					t.Client.Store.Warningf("指定日期天气字段无效: %s", date)
 				}
 				break
 			}
@@ -112,12 +107,12 @@ func WeatherOn(ctx context.Context, store *webconsole.Store, client *http.Client
 	today, err := time.Parse(time.DateOnly, date)
 	temp, code, apparent := current.Get("temperature_2m"), current.Get("weather_code"), current.Get("apparent_temperature")
 	if err != nil || temp.Type != gjson.Number || code.Type != gjson.Number || apparent.Type != gjson.Number {
-		store.Warningf("实时天气日期或气温字段无效")
+		t.Client.Store.Warningf("实时天气日期或气温字段无效")
 		return ""
 	}
 	first, next := forecastFor(date), forecastFor(today.AddDate(0, 0, 1).Format(time.DateOnly))
 	if first == "" || next == "" {
-		store.Warningf("天气预报缺少今天或明天的数据")
+		t.Client.Store.Warningf("天气预报缺少今天或明天的数据")
 		return ""
 	}
 	return fmt.Sprintf("%s，现在 %d°C %s，体感 %d°C；今天 %s；明天 %s", city, roundTemp(temp.Float()), weatherCodes[code.Int()], roundTemp(apparent.Float()), first, next)

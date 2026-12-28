@@ -21,8 +21,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -253,7 +253,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 	now := time.Now()
 	line := fmt.Sprintf("拍摄时间：%d 月 %s，光线、天色和季节按这个时间来。", now.Month(), now.Format("15:04"))
 	var portrait []byte
-	var images []llm.Image
+	var images []clients.Image
 	parts := []string{"一张用手机随手拍的照片：" + describe, line, prompts.PhotoSceneCamera, prompts.PhotoClean}
 	reference := "没有人的照片，没有参考图"
 	if kind == "selfie" {
@@ -271,7 +271,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 		}
 		parts = append(parts, line, prompts.PhotoSelfieCamera, prompts.PhotoClean)
 		reference = "自拍，附图是她的参考图"
-		images = append(images, llm.Image{Label: "她的参考图", URL: dataURL("image/jpeg", portrait)})
+		images = append(images, clients.Image{Label: "她的参考图", URL: dataURL("image/jpeg", portrait)})
 	} else if kind != "scene" {
 		return Media{}, errors.New("照片类型无效")
 	}
@@ -297,7 +297,7 @@ func (l *Library) Photo(ctx context.Context, group string, role config.Preset, k
 		return Media{}, err
 	}
 	digest := fmt.Sprintf("%x", sha1.Sum(jpeg))
-	input := llm.Image{Label: "她自己拍的这张", URL: dataURL("image/jpeg", jpeg)}
+	input := clients.Image{Label: "她自己拍的这张", URL: dataURL("image/jpeg", jpeg)}
 	caption, _, err := l.Describe(ctx, group, Picture{jpeg, input, "jpg", digest}, false)
 	if err != nil {
 		l.Model.Store.Warningf("照片描述失败，使用拍摄需求: %v", err)

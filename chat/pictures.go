@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -99,7 +99,7 @@ func (s *Session) describePicture(m messages.Message, slot int, pic messages.Pic
 }
 
 // 超时后消息可能已移入 history。只给仍在窗口内的原消息附图，按段顺序占槽以保序。
-func (s *Session) attachPicture(m messages.Message, slot int, input llm.Image) bool {
+func (s *Session) attachPicture(m messages.Message, slot int, input clients.Image) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
@@ -112,11 +112,11 @@ func (s *Session) attachPicture(m messages.Message, slot int, input llm.Image) b
 			}
 			if item.Time.After(s.state.Read) || s.recalled != nil {
 				if s.originals == nil {
-					s.originals = make(map[string][]llm.Image)
+					s.originals = make(map[string][]clients.Image)
 				}
 				slots := s.originals[m.ID]
 				if len(slots) < len(m.Pictures) {
-					grown := make([]llm.Image, len(m.Pictures))
+					grown := make([]clients.Image, len(m.Pictures))
 					copy(grown, slots)
 					slots = grown
 				}

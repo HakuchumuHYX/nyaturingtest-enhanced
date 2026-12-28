@@ -18,8 +18,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -39,6 +39,7 @@ type RecallError struct{ error }
 type Index struct {
 	DB           *sql.DB
 	HTTP         *http.Client
+	Searcher     *clients.Searcher
 	Config       *config.Settings
 	Group        string
 	Store        *webconsole.Store
@@ -160,7 +161,7 @@ func Embed(ctx context.Context, store *webconsole.Store, httpClient *http.Client
 	e.URL = strings.TrimRight(e.URL, "/") + "/embeddings"
 	embeddingClient := *httpClient
 	embeddingClient.CheckRedirect = nil
-	resp, err := external.Post(ctx, &embeddingClient, e, map[string]any{"input": input, "model": e.Model, "encoding_format": "float"})
+	resp, err := clients.Post(ctx, &embeddingClient, e, map[string]any{"input": input, "model": e.Model, "encoding_format": "float"})
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +238,7 @@ func Rerank(ctx context.Context, store *webconsole.Store, client *http.Client, e
 	if task != "" {
 		body["instruction"] = task
 	}
-	resp, err := external.Post(ctx, client, endpoint, body)
+	resp, err := clients.Post(ctx, client, endpoint, body)
 	if err != nil {
 		return nil, err
 	}

@@ -17,8 +17,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/external"
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -601,7 +600,7 @@ type dueJargon struct {
 
 // InferDueJargons 对本群跨越阈值阶梯或被群友明示解释的词条执行三步对比推断（含可选联网补缺）。
 // limit <= 0 表示不限制条数（用于每日维护兜底）。
-func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, bot string, priority []string, limit int) (JargonInferStats, error) {
+func (index *Index) InferDueJargons(ctx context.Context, client *clients.Client, bot string, priority []string, limit int) (JargonInferStats, error) {
 	var stats JargonInferStats
 	prioritySet := make(map[string]bool, len(priority))
 	for _, norm := range priority {
@@ -688,7 +687,7 @@ func (index *Index) InferDueJargons(ctx context.Context, client *llm.Client, bot
 	return stats, errors.Join(failures...)
 }
 
-func (index *Index) inferOneJargon(ctx context.Context, client *llm.Client, bot string, item dueJargon) (string, bool, error) {
+func (index *Index) inferOneJargon(ctx context.Context, client *clients.Client, bot string, item dueJargon) (string, bool, error) {
 	ctxLines := make([]string, len(item.contexts))
 	for i, line := range item.contexts {
 		ctxLines[i] = "- " + line
@@ -762,7 +761,7 @@ func (index *Index) inferOneJargon(ctx context.Context, client *llm.Client, bot 
 	return newStatus, true, nil
 }
 
-func (index *Index) inferJargonWebFallback(ctx context.Context, client *llm.Client, item dueJargon, ctxText string) (string, bool, error) {
+func (index *Index) inferJargonWebFallback(ctx context.Context, client *clients.Client, item dueJargon, ctxText string) (string, bool, error) {
 	maxThreshold := jargonThresholds[len(jargonThresholds)-1]
 	finishNoInfo := func(webChecked bool, via string) (string, bool, error) {
 		status, meaning, updated := item.status, item.meaning, false
@@ -777,12 +776,12 @@ func (index *Index) inferJargonWebFallback(ctx context.Context, client *llm.Clie
 	}
 
 	canWeb := item.status == jargonCandidate && !item.webChecked && item.seenCount >= 2 &&
-		index.Config != nil && index.Config.Search.Key != "" && index.HTTP != nil
+		index.Searcher.Enabled()
 	if !canWeb {
 		return finishNoInfo(item.webChecked, "no_info")
 	}
 
-	lines, err := external.Search(ctx, index.Store, index.Group, index.HTTP, index.Config.Search, item.term+" 什么意思 梗 黑话", "")
+	lines, err := index.Searcher.Search(ctx, index.Group, item.term+" 什么意思 梗 黑话", "")
 	if err != nil {
 		log.Warn().Err(err).Str("group", index.Group).Str("term", item.term).Msg("黑话联网补缺搜索失败")
 		if err := index.updateJargonState(ctx, item.id, item.status, item.meaning, item.seenCount, false); err != nil {

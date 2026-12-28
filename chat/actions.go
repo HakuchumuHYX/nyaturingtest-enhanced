@@ -12,7 +12,7 @@ import (
 
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -427,7 +427,7 @@ func (s *Session) sendPoke(self int64, a turnActions) {
 // expand 读取合并转发内容（最多两层），附上图片让后台模型生成摘要并回写到原消息。
 func (s *Session) expand(self int64, m messages.Message) error {
 	var lines []string
-	var pictures []llm.Image
+	var pictures []clients.Image
 	remaining, skipped, extra := 8000, 0, 0
 	nodeCount := 0
 	s.faces.Lock()

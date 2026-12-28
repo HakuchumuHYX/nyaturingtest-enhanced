@@ -1,5 +1,5 @@
-// Package llm 封装模型调用：JSON 解析与修复、重试、熔断、Token 用量记录和 WebConsole 上报。
-package llm
+// Package clients 封装外部服务客户端：模型调用（JSON 修复、重试、熔断与用量记录）、通用 POST 和联网搜索。
+package clients
 
 import (
 	"bufio"
@@ -28,7 +28,6 @@ import (
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 	"autochat/plugins/nyaturingtest/webconsole"
 )
@@ -65,7 +64,7 @@ func (c *Client) Status() Status {
 	var kind, msg string
 	if failure := c.last.Load(); failure != nil {
 		kind = failure.Kind
-		msg = prompts.Prefix(failure.Err.Error(), 300)
+		msg = prefix(failure.Err.Error(), 300)
 	}
 	return Status{
 		Name:                    c.name,
@@ -413,7 +412,7 @@ func (c *Client) generate(ctx context.Context, session, system, prompt string, d
 				// 残缺 JSON 可能被自动修复为看似有效的部分结果，不能据此推进日期。
 				parsed, parseErr := parseStrict(reply.content)
 				if parseErr != nil {
-					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(reply.content)).Str("preview", prompts.Limit(strings.TrimSpace(reply.content), 200)).Err(parseErr).Msg("daily_invalid_json")
+					log.Warn().Str("session", session).Int("chars", utf8.RuneCountInString(reply.content)).Str("preview", limitText(strings.TrimSpace(reply.content), 200)).Err(parseErr).Msg("daily_invalid_json")
 					return result, c.failure("invalid_json", parseErr)
 				}
 				return parsed, nil

@@ -15,9 +15,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/external"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/images"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/persona"
@@ -114,7 +113,7 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 	}
 	fields["is_relevant"] = relevant
 	args := map[string]string{}
-	if s.Settings.Search.Key != "" {
+	if s.Searcher.Enabled() {
 		args["web_query_requirement"] = prompts.WebQueryRequirement
 	}
 	if _, err := s.statusFields(fields, state.Preset, previousLook); err != nil {
@@ -132,7 +131,7 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 }
 
 // 同一轮固定消息顺序与时间边界，只刷新异步修改过的内容，不把新收到的消息或延后时间戳带入本轮。
-func (s *Session) refreshMessages(previous, unread []messages.Message, focus int) []llm.Image {
+func (s *Session) refreshMessages(previous, unread []messages.Message, focus int) []clients.Image {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := make(map[string]*messages.Message, len(s.history))
@@ -154,7 +153,7 @@ func (s *Session) refreshMessages(previous, unread []messages.Message, focus int
 	if focus < 0 {
 		return nil
 	}
-	var inputs []llm.Image
+	var inputs []clients.Image
 	for _, img := range s.originals[unread[focus].ID] {
 		if img.URL != "" {
 			inputs = append(inputs, img)
@@ -163,7 +162,7 @@ func (s *Session) refreshMessages(previous, unread []messages.Message, focus int
 	return inputs
 }
 
-func (s *Session) chatMessages(fields map[string]any, previous, unread []messages.Message, focus int) []llm.Image {
+func (s *Session) chatMessages(fields map[string]any, previous, unread []messages.Message, focus int) []clients.Image {
 	inputs := s.refreshMessages(previous, unread, focus)
 	fields["recent_msgs"] = recentMessages(previous)
 	type chatMessage struct {
@@ -373,7 +372,7 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 	focus := -1
 	if valid {
 		s.correct(feedback, unread, refs)
-		score := llm.Score(feedback.Get("willing"), 0)
+		score := clients.Score(feedback.Get("willing"), 0)
 		willing = score
 		speak = score >= threshold
 		focus = messageIndex(feedback.Get("focus"), unread)
@@ -460,12 +459,12 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 			fields["recalled_history"] = prompts.Limit(strings.Join(lines, "\n"), 1200)
 		}
 	}
-	if query := strings.TrimSpace(feedback.Get("web_query").Str); query != "" && s.Settings.Search.Key != "" {
+	if query := strings.TrimSpace(feedback.Get("web_query").Str); query != "" && s.Searcher.Enabled() {
 		question := ""
 		if focus >= 0 {
 			question = strings.TrimSpace(messageMarker.ReplaceAllString(unread[focus].Content, ""))
 		}
-		lines, err := external.Search(s.ctx, s.Store, s.ID, s.HTTP, s.Settings.Search, query, question)
+		lines, err := s.Searcher.Search(s.ctx, s.ID, query, question)
 		if err != nil {
 			log.Warn().Err(err).Msg("网页搜索失败")
 		} else {
@@ -497,7 +496,7 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 		return
 	}
 	fields["diary"] = status.ChatDiary(threads.Since)
-	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
+	fields["weather"] = s.Timeline.Weather(s.ctx, status.Current())
 	if feed := status.RecentFeed(); len(feed) > 0 && len(queries) > 0 {
 		e := s.Settings.Rerank
 		ranks, err := memory.Rerank(s.ctx, s.Store, s.HTTP, e.Endpoint, queries[0], feed, "", e.Threshold)
@@ -626,10 +625,10 @@ func (s *Session) photoProblem(err error) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	note := prompts.PhotoFailedNote
+	note := messages.PhotoFailedNote
 	switch {
 	case errors.Is(err, images.Blocked):
-		note = prompts.PhotoBlockedNote
+		note = messages.PhotoBlockedNote
 	case !errors.Is(err, images.MissingPortrait):
 		s.photoReady = time.Now().Add(10 * time.Minute)
 	}

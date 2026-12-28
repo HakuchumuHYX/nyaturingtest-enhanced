@@ -17,7 +17,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -120,7 +120,7 @@ func (index *Index) materials(ctx context.Context) (map[string]*material, error)
 }
 
 // Maintain 每日整理：汇总各成员的新记忆生成档案，再更新群志，单步失败会收集错误后继续。
-func (index *Index) Maintain(ctx context.Context, model *llm.Client, bot string) (DigestStats, error) {
+func (index *Index) Maintain(ctx context.Context, model *clients.Client, bot string) (DigestStats, error) {
 	var stats DigestStats
 	users, err := index.materials(ctx)
 	if err != nil {
@@ -163,7 +163,7 @@ type chunk struct {
 }
 
 // condense 把新碎片交给模型压缩；超过单次上下文上限时按时间分段并发提炼要点再合并。
-func (index *Index) condense(ctx context.Context, model *llm.Client, rows []fragment, fields map[string]string) (gjson.Result, error) {
+func (index *Index) condense(ctx context.Context, model *clients.Client, rows []fragment, fields map[string]string) (gjson.Result, error) {
 	limit, points, template := 12000, prompts.GroupPoints, prompts.GroupNotes
 	if fields["user_id"] != "" {
 		limit, points, template = 8000, prompts.ProfilePoints, prompts.Profile
@@ -218,7 +218,7 @@ func (index *Index) condense(ctx context.Context, model *llm.Client, rows []frag
 	return model.Generate(ctx, index.Group, prompts.JsonSystemPrompt, prompts.Render(template, fields))
 }
 
-func (index *Index) summarize(ctx context.Context, model *llm.Client, bot, user string, m *material) (bool, error) {
+func (index *Index) summarize(ctx context.Context, model *clients.Client, bot, user string, m *material) (bool, error) {
 	var old, after string
 	key := "group_notes"
 	var err error

@@ -13,9 +13,9 @@ import (
 
 	"github.com/tidwall/gjson"
 
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/images"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/persona"
@@ -37,9 +37,10 @@ type Runtime struct {
 	Store                      *webconsole.Store
 	Timeline                   *persona.Timeline
 	HTTP                       *http.Client
+	Searcher                   *clients.Searcher
 	DB                         *sql.DB
 	Settings                   *config.Settings
-	Feedback, Chat, Background *llm.Client
+	Feedback, Chat, Background *clients.Client
 	Send                       func(context.Context, int64, string, string, string, images.Media) (string, error)
 }
 
@@ -58,7 +59,7 @@ type Session struct {
 	photoTimes  []time.Time
 	background  sync.WaitGroup
 	activeTasks atomic.Int64
-	originals   map[string][]llm.Image
+	originals   map[string][]clients.Image
 	recalled    map[string]string
 	ID          string
 	Role        config.Preset
@@ -154,7 +155,7 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Session{
-		index:   memory.Index{Store: rt.Store, DB: rt.DB, HTTP: rt.HTTP, Config: rt.Settings, Group: id},
+		index:   memory.Index{Store: rt.Store, DB: rt.DB, HTTP: rt.HTTP, Searcher: rt.Searcher, Config: rt.Settings, Group: id},
 		Runtime: rt, groupLimits: limits, ID: id, Role: role, state: state, history: history,
 		ctx: ctx, cancel: cancel, done: make(chan struct{}), wake: make(chan struct{}, 1),
 	}

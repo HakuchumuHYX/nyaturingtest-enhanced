@@ -19,7 +19,7 @@ import (
 	zero "github.com/wdvxdr1123/ZeroBot"
 
 	"autochat/plugins/nyaturingtest/chat"
-	"autochat/plugins/nyaturingtest/llm"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/persona"
 	"autochat/plugins/nyaturingtest/storage"
@@ -354,7 +354,7 @@ type overviewResponse struct {
 	NowMs       int64             `json:"now_ms"`
 	Bots        []string          `json:"bots"`
 	StartedAtMs int64             `json:"started_at_ms"`
-	LLM         []llm.Status      `json:"llm"`
+	LLM         []clients.Status  `json:"llm"`
 }
 
 func (p *Plugin) apiOverview(_ *http.Request) (any, error) {
@@ -409,7 +409,7 @@ func (p *Plugin) apiOverview(_ *http.Request) (any, error) {
 		NowMs:       now.UnixMilli(),
 		Bots:        bots,
 		StartedAtMs: p.started.UnixMilli(),
-		LLM:         []llm.Status{p.Chat.Status(), p.Feedback.Status(), p.Background.Status()},
+		LLM:         []clients.Status{p.Chat.Status(), p.Feedback.Status(), p.Background.Status()},
 	}, nil
 }
 

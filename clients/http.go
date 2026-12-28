@@ -1,5 +1,4 @@
-// Package external 封装外部 HTTP 服务：通用 POST 调用、联网搜索和 Open-Meteo 天气查询。
-package external
+package clients
 
 import (
 	"bytes"
@@ -10,11 +9,11 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/webconsole"
 )
 
@@ -51,16 +50,34 @@ func Post(ctx context.Context, client *http.Client, endpoint config.Endpoint, bo
 	return gjson.ParseBytes(raw), nil
 }
 
+// Searcher 封装联网搜索端点的固定依赖，对外提供按群记账的检索接口。
+type Searcher struct {
+	HTTP     *http.Client
+	Store    *webconsole.Store
+	Endpoint config.Endpoint
+}
+
+// NewSearcher 创建联网搜索客户端。
+func NewSearcher(httpClient *http.Client, store *webconsole.Store, endpoint config.Endpoint) *Searcher {
+	return &Searcher{HTTP: httpClient, Store: store, Endpoint: endpoint}
+}
+
+// Enabled 判断联网搜索端点和 HTTP 客户端是否已就绪。
+func (s *Searcher) Enabled() bool {
+	return s != nil && s.HTTP != nil && s.Endpoint.Key != ""
+}
+
 // Search 调用联网搜索接口并整理成摘要行，同时把调用记录到 WebConsole。
-func Search(ctx context.Context, store *webconsole.Store, group string, client *http.Client, e config.Endpoint, query, question string) (results []string, err error) {
+func (s *Searcher) Search(ctx context.Context, group, query, question string) (results []string, err error) {
 	start := time.Now()
-	defer func() { store.Call("web_search", "search", group, start, err) }()
+	defer func() { s.Store.Call("web_search", "search", group, start, err) }()
+	e := s.Endpoint
 	e.URL += "/search"
-	body := map[string]any{"query": prompts.Prefix(query, 128), "count": 5}
+	body := map[string]any{"query": prefix(query, 128), "count": 5}
 	if question != "" {
-		body["ori_question"] = prompts.Prefix(question, 128)
+		body["ori_question"] = prefix(question, 128)
 	}
-	response, err := Post(ctx, client, e, body)
+	response, err := Post(ctx, s.HTTP, e, body)
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +90,7 @@ func Search(ctx context.Context, store *webconsole.Store, group string, client *
 		if !row.IsObject() {
 			return nil, fmt.Errorf("搜索结果不是对象")
 		}
-		date := prompts.Prefix(row.Get("date").Str, 10)
+		date := prefix(row.Get("date").Str, 10)
 		if date == "" {
 			date = "日期不明"
 		}
@@ -81,8 +98,40 @@ func Search(ctx context.Context, store *webconsole.Store, group string, client *
 		if text == "" {
 			text = row.Get("snippet").Str
 		}
-		text = prompts.Prefix(strings.Join(strings.Fields(text), " "), 400)
+		text = prefix(strings.Join(strings.Fields(text), " "), 400)
 		lines = append(lines, fmt.Sprintf("%s（%s，%s）：%s", row.Get("title").Str, row.Get("site_name").Str, date, text))
 	}
 	return lines, nil
+}
+
+func prefix(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == limit {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func limitText(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	count := 0
+	cut := -1
+	for i := range s {
+		if count == limit-1 {
+			cut = i
+		}
+		if count == limit {
+			return strings.TrimRightFunc(s[:cut], unicode.IsSpace) + "…"
+		}
+		count++
+	}
+	return s
 }

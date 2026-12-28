@@ -21,9 +21,9 @@ import (
 	"github.com/wdvxdr1123/ZeroBot/message"
 
 	"autochat/plugins/nyaturingtest/chat"
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
 	"autochat/plugins/nyaturingtest/images"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/persona"
 	"autochat/plugins/nyaturingtest/storage"
 	"autochat/plugins/nyaturingtest/webconsole"
@@ -70,6 +70,7 @@ func Start(parent context.Context) (*Plugin, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	store := webconsole.Open(cfg.ConsoleDB)
+	searcher := clients.NewSearcher(client, store, cfg.Search)
 	rt := &chat.Runtime{
 		Action:     action,
 		Online:     onlineBot,
@@ -77,14 +78,15 @@ func Start(parent context.Context) (*Plugin, error) {
 		DB:         db,
 		Settings:   cfg,
 		HTTP:       client,
-		Chat:       llm.New(db, client, "chat", cfg.Chat),
-		Feedback:   llm.New(db, client, "feedback", cfg.Feedback),
-		Background: llm.New(db, client, "background", cfg.Background),
+		Searcher:   searcher,
+		Chat:       clients.New(db, client, "chat", cfg.Chat),
+		Feedback:   clients.New(db, client, "feedback", cfg.Feedback),
+		Background: clients.New(db, client, "background", cfg.Background),
 	}
-	for _, model := range []*llm.Client{rt.Chat, rt.Feedback, rt.Background} {
+	for _, model := range []*clients.Client{rt.Chat, rt.Feedback, rt.Background} {
 		model.Store = store
 	}
-	rt.Timeline = &persona.Timeline{DB: db, Client: rt.Background, HTTP: client, Search: cfg.Search}
+	rt.Timeline = &persona.Timeline{DB: db, Client: rt.Background, HTTP: client, Searcher: searcher}
 	rt.Images = &images.Library{DB: db, HTTP: client, Model: rt.Background, Settings: cfg}
 	p := &Plugin{
 		Runtime: rt, ctx: ctx, cancel: cancel, client: client,

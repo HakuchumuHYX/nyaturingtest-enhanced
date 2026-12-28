@@ -10,7 +10,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
-	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/memory"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/persona"
@@ -67,7 +66,7 @@ func (s *Session) initiate(now time.Time) (err error) {
 	}
 	fields["now"] = status.DescribeNow(lastLook)
 	fields["plan"] = status.Plan
-	fields["weather"] = external.Weather(s.ctx, s.Store, s.HTTP, status.Current())
+	fields["weather"] = s.Timeline.Weather(s.ctx, status.Current())
 	fields["feed"] = status.RecentFeed()
 	fields["silence_minutes"] = int(now.Sub(last.Time).Minutes())
 	threads, err := memory.OpenThreads(s.DB, s.ID, nil, false, false)

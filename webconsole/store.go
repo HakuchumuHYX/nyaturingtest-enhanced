@@ -16,10 +16,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
-	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
 
@@ -180,7 +180,7 @@ func (s *Store) diagnostic(level, message string) {
 		return
 	}
 	s.Record(`INSERT INTO diagnostic_logs(created_at_ms,level,logger_name,plugin_name,message_summary,full_log_gzip)
-		VALUES(?,?,?,'nyaturingtest',?,?)`, now.UnixMilli(), level, name, prompts.Prefix(message, 2000), compressed.Bytes())
+		VALUES(?,?,?,'nyaturingtest',?,?)`, now.UnixMilli(), level, name, prefix(message, 2000), compressed.Bytes())
 }
 
 // CallError 把失败归类为固定分类供统计使用，原始错误保留用于诊断。
@@ -205,7 +205,7 @@ func HTTPError(status int, body string) *CallError {
 	}
 	msg := fmt.Sprintf("HTTP %d", status)
 	if detail := strings.Join(strings.Fields(body), " "); detail != "" {
-		msg += ": " + prompts.Limit(detail, 300)
+		msg += ": " + limitText(detail, 300)
 	}
 	return &CallError{Kind: kind, Err: errors.New(msg)}
 }
@@ -241,4 +241,36 @@ func (s *Store) Call(endpoint, model, group string, start time.Time, err error) 
 	}
 	s.Record(`INSERT INTO autochat_llm_calls(created_at_ms,endpoint,model,session_id,ok,latency_ms,error_type)
 		VALUES(?,?,?,NULLIF(?,''),?,?,?)`, now.UnixMilli(), endpoint, model, group, err == nil, now.Sub(start).Milliseconds(), kind)
+}
+
+func prefix(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == limit {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func limitText(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	count := 0
+	cut := -1
+	for i := range s {
+		if count == limit-1 {
+			cut = i
+		}
+		if count == limit {
+			return strings.TrimRightFunc(s[:cut], unicode.IsSpace) + "…"
+		}
+		count++
+	}
+	return s
 }

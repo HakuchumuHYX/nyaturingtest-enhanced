@@ -18,7 +18,6 @@ import (
 	"github.com/tidwall/gjson"
 
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/external"
 	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
@@ -542,7 +541,7 @@ type GrowthStats struct {
 
 // RefreshFeed 根据人生线、当前状态和打算生成搜索词，联网挑选最多 6 条新动态并保留近三天内容。
 func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.Preset, stats *GrowthStats) error {
-	if t.Search.Key == "" {
+	if !t.Searcher.Enabled() {
 		return nil
 	}
 	status, err := Load(t.DB, preset)
@@ -587,7 +586,7 @@ func (t *Timeline) RefreshFeed(ctx context.Context, preset string, role config.P
 		if query == "" {
 			continue
 		}
-		items, err := external.Search(ctx, t.Client.Store, "persona:"+preset, t.HTTP, t.Search, query, q.Get("why").Str)
+		items, err := t.Searcher.Search(ctx, "persona:"+preset, query, q.Get("why").Str)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -809,7 +808,7 @@ func (t *Timeline) generateDayGrowth(ctx context.Context, preset string, role co
 	}
 	if out.diaryDue && len(segments) > 0 {
 		for _, city := range cities {
-			if line := external.WeatherOn(ctx, t.Client.Store, t.HTTP, places[city], date); line != "" {
+			if line := t.WeatherOn(ctx, places[city], date); line != "" {
 				weather = append(weather, line)
 			}
 		}

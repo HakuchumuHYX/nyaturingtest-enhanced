@@ -41,10 +41,6 @@ const PhotoGuideline = `8b. 照片：reply 的每项可带一个 photo，像真�
 const PhotoOutput = `,
         "photo": null`
 
-const PhotoFailedNote = `[想发一张照片，没发出去]`
-
-const PhotoBlockedNote = `[这张照片发不出去]`
-
 const PhotoSelfieCamera = `镜头：取景的就是她手里那部手机的前置摄像头，她伸手拿着手机，一臂远的近距离视角，略带广角，构图随手、可能有点歪；所以画面里看得到她，看不到她拿的那部手机。对着镜子拍的除外，那时镜子里能看到她举着手机。`
 
 const PhotoSceneCamera = `镜头：她站在镜头后面，用手机拍眼前的东西，画面里只有眼前的东西和景色。全写实：普通人发朋友圈的生活照，构图随意，现场的光线，真实的材质、景深和噪点，原图直出。`

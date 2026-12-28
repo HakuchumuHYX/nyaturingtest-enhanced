@@ -33,8 +33,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -45,7 +45,7 @@ type Library struct {
 	DB       *sql.DB
 	HTTP     *http.Client
 	Settings *config.Settings
-	Model    *llm.Client
+	Model    *clients.Client
 }
 
 var downloads = make(chan struct{}, 3)
@@ -177,7 +177,7 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 // Picture 是下载并预处理后的图片，包含原始字节、模型输入和内容摘要。
 type Picture struct {
 	Data        []byte
-	Input       llm.Image
+	Input       clients.Image
 	Ext, Digest string
 }
 
@@ -230,10 +230,10 @@ func jpegBytes(img image.Image, quality int) ([]byte, error) {
 
 // Prepare 校验图片像素，按最长边 1280 缩放并编码为 data URL，返回扩展名。
 // Chat 只看原图首帧；描述请求可能比看群等待时间更长，先把原图交给会话。
-func Prepare(data []byte) (llm.Image, string, error) {
+func Prepare(data []byte) (clients.Image, string, error) {
 	img, ext, err := decode(data, true)
 	if err != nil {
-		return llm.Image{}, "", err
+		return clients.Image{}, "", err
 	}
 	img = imaging.Fit(img, 1280, 1280, imaging.Lanczos)
 	var payload []byte
@@ -247,9 +247,9 @@ func Prepare(data []byte) (llm.Image, string, error) {
 		payload, err = jpegBytes(img, 90)
 	}
 	if err != nil {
-		return llm.Image{}, "", err
+		return clients.Image{}, "", err
 	}
-	return llm.Image{URL: dataURL(mime, payload)}, ext, nil
+	return clients.Image{URL: dataURL(mime, payload)}, ext, nil
 }
 
 // animationFrames 在全帧解码前扫描容器头部统计帧数，不解码像素；无法识别时返回 ok=false。

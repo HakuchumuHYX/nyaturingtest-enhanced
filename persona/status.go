@@ -18,9 +18,8 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/tidwall/gjson"
 
+	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/config"
-	"autochat/plugins/nyaturingtest/external"
-	"autochat/plugins/nyaturingtest/llm"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
 )
@@ -260,15 +259,16 @@ func Load(db *sql.DB, preset string) (Status, error) {
 
 // Timeline 负责按预设推进日程状态，并串行化同一预设的模型决策。
 type Timeline struct {
-	HTTP    *http.Client
-	Search  config.Endpoint
-	DB      *sql.DB
-	Client  *llm.Client
-	mu      sync.Mutex
-	Context context.Context
-	Wake    func(string)
-	tasks   sync.WaitGroup
-	calls   map[string]*callsState
+	HTTP         *http.Client
+	Searcher     *clients.Searcher
+	DB           *sql.DB
+	Client       *clients.Client
+	mu           sync.Mutex
+	weatherCache sync.Map
+	Context      context.Context
+	Wake         func(string)
+	tasks        sync.WaitGroup
+	calls        map[string]*callsState
 }
 
 func (t *Timeline) activity(ctx context.Context, preset, bot string, now time.Time) (string, error) {
@@ -428,7 +428,7 @@ func (t *Timeline) Decide(ctx context.Context, preset string, role config.Preset
 		source = "start"
 		args["task"] += "时间线还是空的：这次一定要写上ta现在在哪个城市（city、lat、lon），按人生线里ta住在哪。"
 	}
-	args["weather"] = cmp.Or(external.Weather(ctx, t.Client.Store, t.HTTP, status.Current()), "(不知道)")
+	args["weather"] = cmp.Or(t.Weather(ctx, status.Current()), "(不知道)")
 	args["status_background"] = prompts.Render(prompts.StatusBackground, args)
 	result, err := t.Client.Generate(ctx, "status:"+preset, prompts.JsonSystemPrompt, prompts.Render(template, args))
 	if ctx.Err() != nil {
