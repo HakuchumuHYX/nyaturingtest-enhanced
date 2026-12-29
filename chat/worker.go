@@ -2,7 +2,6 @@ package chat
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -99,12 +98,7 @@ func (s *Session) statusFields(fields map[string]any, preset string, previousLoo
 	return status, nil
 }
 
-func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool, previousLook time.Time) (gjson.Result, memory.Threads, map[string]string, error) {
-	threads, err := memory.OpenThreads(s.DB, s.ID, unread, true, false)
-	if err != nil {
-		return gjson.Result{}, memory.Threads{}, nil, err
-	}
-	fields["threads"] = threads.Items
+func (s *Session) askFeedback(self int64, state storage.State, unread []messages.Message, fields map[string]any, relevant bool, previousLook time.Time) (gjson.Result, map[string]string, error) {
 	lines, refs, err := s.index.Search(s.ctx, unread, state.Summary)
 	if err != nil {
 		s.Store.Warningf("记忆召回失败: %v", err)
@@ -117,17 +111,17 @@ func (s *Session) askFeedback(self int64, state storage.State, unread []messages
 		args["web_query_requirement"] = prompts.WebQueryRequirement
 	}
 	if _, err := s.statusFields(fields, state.Preset, previousLook); err != nil {
-		return gjson.Result{}, memory.Threads{}, nil, err
+		return gjson.Result{}, nil, err
 	}
 	prompt, err := prompts.Dynamic(prompts.Feedback, prompts.FeedbackFields, fields, args)
 	if err != nil {
-		return gjson.Result{}, memory.Threads{}, nil, err
+		return gjson.Result{}, nil, err
 	}
 	feedback, err := s.Feedback.Generate(s.ctx, s.ID, prompts.FeedbackSystemPrompt, prompt)
 	if err != nil {
-		return feedback, threads, refs, llmCallError{err: err}
+		return feedback, refs, llmCallError{err: err}
 	}
-	return feedback, threads, refs, nil
+	return feedback, refs, nil
 }
 
 // 同一轮固定消息顺序与时间边界，只刷新异步修改过的内容，不把新收到的消息或延后时间戳带入本轮。
@@ -216,7 +210,6 @@ type turnContext struct {
 	fields       map[string]any
 	profiles     []profile
 	feedback     gjson.Result
-	threads      memory.Threads
 	actions      turnActions
 	focus        int
 	previousLook time.Time
@@ -342,7 +335,7 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 			}()
 		}
 	}
-	feedback, threads, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
+	feedback, refs, err := s.askFeedback(self, state, unread, fields, trigger == "relevant", previousLook)
 	if err != nil {
 		if errors.Is(err, errAway) || s.ctx.Err() != nil {
 			return turnContext{}, false, 0
@@ -412,7 +405,6 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 		fields:       fields,
 		profiles:     initialProfiles,
 		feedback:     feedback,
-		threads:      threads,
 		actions:      actions,
 		focus:        focus,
 		previousLook: previousLook,
@@ -423,7 +415,7 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 }
 
 func (s *Session) respondTurn(self int64, turn turnContext) {
-	state, fields, feedback, threads := turn.state, turn.fields, turn.feedback, turn.threads
+	state, fields, feedback := turn.state, turn.fields, turn.feedback
 	history, unread, start, focus := turn.history, turn.unread, turn.start, turn.focus
 	fields["summary"] = prompts.Limit(state.Summary, 1200)
 	fields["mood"] = Mood(state, false)
@@ -431,6 +423,43 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	queries := memory.Queries(unread)
 	if summary := strings.TrimSpace(state.Summary); summary != "" {
 		queries = append(queries, summary)
+	}
+	var targetBatch []messages.Message
+	if focus >= 0 {
+		targetBatch = unread[focus : focus+1]
+	} else {
+		for i := len(unread) - 1; i >= 0; i-- {
+			if unread[i].User != "" && unread[i].Name != s.Role.Name && unread[i].User != messages.GroupBot {
+				targetBatch = unread[i : i+1]
+				break
+			}
+		}
+	}
+	threads, err := memory.OpenThreads(s.DB, s.ID, targetBatch, true, false)
+	if err != nil {
+		s.Store.Warningf("读取近期事项失败: %v", err)
+	}
+	userNotes := map[string][]string{}
+	var groupNotes []string
+	for _, item := range threads.Items {
+		line := fmt.Sprintf("[%s|%s] %s", item.Said, item.Kind, item.Content)
+		if item.Due != "" {
+			line += "（日期 " + item.Due + "）"
+		}
+		if item.User != "" {
+			userNotes[item.User] = append(userNotes[item.User], line)
+		} else {
+			groupNotes = append(groupNotes, line)
+		}
+	}
+	if len(groupNotes) > 0 {
+		base, _ := fields["group_notes"].(string)
+		extra := "[近期群内约定]\n" + strings.Join(groupNotes, "\n")
+		if strings.TrimSpace(base) != "" {
+			fields["group_notes"] = base + "\n\n" + extra
+		} else {
+			fields["group_notes"] = extra
+		}
 	}
 	// 关系用沉淀后的好感度，上次见面天数保留看群开始时的值。
 	previousDays := map[string]*int{}
@@ -442,6 +471,7 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 		p := &profiles[i]
 		p.Days = previousDays[p.User]
 		p.Relation = prompts.RelationForModel[relation(*p.Affinity)]
+		p.RecentNotes = userNotes[p.User]
 		p.User, p.Affinity = "", nil
 	}
 	fields["related_profiles"] = profiles
@@ -474,7 +504,6 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	args := map[string]string{}
 	keys := prompts.ChatFields
 	var album map[string]images.Media
-	var err error
 	if s.Settings.Image.Model != "" {
 		args["photo_guideline"] = prompts.PhotoGuideline
 		args["photo_output"] = prompts.PhotoOutput
@@ -540,12 +569,6 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	if statusUpdate := answer.Get("status"); statusUpdate.IsObject() {
 		if err := s.Timeline.Apply(s.ctx, state.Preset, status, statusUpdate, "chat"); err != nil {
 			s.Store.Warningf("更新时间线失败: %v", err)
-		}
-	}
-	if answer.Get("threads.#").Int() > 0 {
-		err := storage.Write(s.DB, func(tx *sql.Tx) error { return threads.Close(tx, answer.Get("threads")) })
-		if err != nil {
-			s.Store.Warningf("关闭事项失败: %v", err)
 		}
 	}
 	for i, m := range unread {

@@ -152,10 +152,15 @@ func maskJargonMatches(buf []byte, norm string) bool {
 	}
 }
 
+const (
+	replyDrop  = iota // 剔除引用，避免重复计词频
+	replyBody         // 展开引用原文，供看群命中黑话注入
+	replyQuote        // 保留简短「回复某人「…」」，供黑话推断保留因果语境
+)
+
 // stripNoiseMarkers 去掉方括号媒体/动作噪声，保留图片/表情包描述与卡片/转发摘要；
-// keepReply 为 true 时一并保留引用原文，供看群命中注入；为 false 时剔除引用避免重复计数。
-// 从内向外最多剥离两层，以兼容引用内嵌套的图片/表情标记。
-func stripNoiseMarkers(text string, keepReply bool) string {
+// reply 控制引用标记的处理方式。从内向外最多剥离两层，以兼容引用内嵌套的图片/表情标记。
+func stripNoiseMarkers(text string, reply int) string {
 	for range 2 {
 		next := jargonBracket.ReplaceAllStringFunc(text, func(token string) string {
 			inner := token[1 : len(token)-1]
@@ -170,11 +175,20 @@ func stripNoiseMarkers(text string, keepReply bool) string {
 				_, body, _ := strings.Cut(inner, ": ")
 				return " " + body + " "
 			case strings.HasPrefix(inner, "回复 ") && strings.Contains(inner, `: "`):
-				if !keepReply {
+				head, body, _ := strings.Cut(inner, `: "`)
+				body = strings.TrimSpace(strings.TrimSuffix(body, `"`))
+				switch reply {
+				case replyBody:
+					return " " + body + " "
+				case replyQuote:
+					who := strings.TrimSpace(strings.TrimPrefix(head, "回复 "))
+					if body == "" {
+						return " "
+					}
+					return " 回复" + who + "「" + prompts.Limit(body, 35) + "」 "
+				default:
 					return " "
 				}
-				_, body, _ := strings.Cut(inner, `: "`)
-				return " " + strings.TrimSuffix(body, `"`) + " "
 			default:
 				return " "
 			}
@@ -188,11 +202,15 @@ func stripNoiseMarkers(text string, keepReply bool) string {
 }
 
 func cleanSnippetText(text string) string {
-	return strings.Join(strings.Fields(stripNoiseMarkers(text, false)), " ")
+	return strings.Join(strings.Fields(stripNoiseMarkers(text, replyQuote)), " ")
 }
 
 func isMemberSpeech(m messages.Message, bot string) bool {
 	return m.Name != bot && m.User != messages.GroupBot && !m.Action()
+}
+
+func isContextSpeech(m messages.Message) bool {
+	return m.User != messages.GroupBot && !m.Action()
 }
 
 func isVisualOnlySticker(content string) bool {
@@ -201,7 +219,7 @@ func isVisualOnlySticker(content string) bool {
 		strings.Count(trimmed, "[") == 1 && !strings.Contains(trimmed, "配字")
 }
 
-func buildJargonSnippet(batch []messages.Message, idx int, bot string) string {
+func buildJargonSnippet(batch []messages.Message, idx int) string {
 	cur := batch[idx]
 	curText := cleanSnippetText(cur.Content)
 	if curText == "" {
@@ -210,11 +228,11 @@ func buildJargonSnippet(batch []messages.Message, idx int, bot string) string {
 	var before []string
 	for j := idx - 1; j >= max(0, idx-5) && len(before) < 2; j-- {
 		m := batch[j]
-		if !isMemberSpeech(m, bot) || cur.Time.Sub(m.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
 			continue
 		}
 		if text := cleanSnippetText(m.Content); text != "" {
-			before = append(before, m.Name+": "+prompts.Limit(text, 65))
+			before = append(before, m.Name+": "+prompts.Limit(text, 70))
 		}
 	}
 	slices.Reverse(before)
@@ -222,19 +240,19 @@ func buildJargonSnippet(batch []messages.Message, idx int, bot string) string {
 	var after []string
 	for j := idx + 1; j < min(len(batch), idx+6) && len(after) < 2; j++ {
 		m := batch[j]
-		if !isMemberSpeech(m, bot) || m.Time.Sub(cur.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
 			continue
 		}
 		if text := cleanSnippetText(m.Content); text != "" {
-			after = append(after, m.Name+": "+prompts.Limit(text, 65))
+			after = append(after, m.Name+": "+prompts.Limit(text, 70))
 		}
 	}
 
 	parts := make([]string, 0, len(before)+1+len(after))
 	parts = append(parts, before...)
-	parts = append(parts, cur.Name+": "+prompts.Limit(curText, 90))
+	parts = append(parts, cur.Name+": "+prompts.Limit(curText, 120))
 	parts = append(parts, after...)
-	return prompts.Limit(strings.Join(parts, " / "), 320)
+	return prompts.Limit(strings.Join(parts, " / "), 360)
 }
 
 func appendJargonContext(contexts []string, snippet string) []string {
@@ -342,14 +360,14 @@ func (index *Index) MatchJargon(previous, unread []messages.Message) ([]string, 
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(stripNoiseMarkers(m.Content, true))
+		buf.WriteString(stripNoiseMarkers(m.Content, replyBody))
 		buf.WriteByte('\n')
 	}
 	for _, m := range unread {
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(stripNoiseMarkers(m.Content, true))
+		buf.WriteString(stripNoiseMarkers(m.Content, replyBody))
 		buf.WriteByte('\n')
 	}
 	lower := strings.ToLower(buf.String())
@@ -466,7 +484,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 				if !isMemberSpeech(m, bot) {
 					continue
 				}
-				lower := strings.ToLower(stripNoiseMarkers(m.Content, false))
+				lower := strings.ToLower(stripNoiseMarkers(m.Content, replyDrop))
 				if containsJargonTerm(lower, norm) {
 					found = true
 					if matchedAt.IsZero() || m.Time.Before(matchedAt) {
@@ -510,7 +528,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 		if !isMemberSpeech(m, bot) {
 			continue
 		}
-		lower := strings.ToLower(stripNoiseMarkers(m.Content, false))
+		lower := strings.ToLower(stripNoiseMarkers(m.Content, replyDrop))
 		if strings.TrimSpace(lower) == "" {
 			continue
 		}
@@ -524,7 +542,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 				continue
 			}
 			if !snippetReady {
-				snippet = buildJargonSnippet(batch, i, bot)
+				snippet = buildJargonSnippet(batch, i)
 				snippetReady = true
 			}
 			r.seenCount++

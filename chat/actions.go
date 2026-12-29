@@ -239,6 +239,9 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 	}
 	selfID := strconv.FormatInt(self, 10)
 	byBot := m.User == selfID
+	if byBot && m.ReactionID != "" {
+		s.markReactedLocked(m.ReactionID, time.Now())
+	}
 	recent := s.history[max(0, len(s.history)-20):]
 	for _, target := range recent {
 		if target.ID != m.ReactionID {
@@ -298,6 +301,28 @@ type turnActions struct {
 	emojiID, react, poke string
 }
 
+func (s *Session) markReactedLocked(target string, now time.Time) {
+	if target == "" {
+		return
+	}
+	if s.reacted == nil {
+		s.reacted = map[string]time.Time{}
+	}
+	cutoff := now.Add(-time.Hour)
+	for id, at := range s.reacted {
+		if at.Before(cutoff) {
+			delete(s.reacted, id)
+		}
+	}
+	s.reacted[target] = now
+}
+
+func (s *Session) markReacted(target string) {
+	s.mu.Lock()
+	s.markReactedLocked(target, time.Now())
+	s.mu.Unlock()
+}
+
 // reactTargetID 检查消息是否可作为贴表情目标，满足条件时返回平台消息 ID。
 func (s *Session) reactTargetID(m messages.Message, now time.Time) int64 {
 	if m.User == messages.GroupBot || m.Name == s.Role.Name || m.ReactionOwn || m.OnlySticker {
@@ -314,6 +339,9 @@ func (s *Session) reactTargetID(m messages.Message, now time.Time) int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.recalled[m.ID] != "" || (m.ReactionID != "" && s.recalled[m.ReactionID] != "") {
+		return 0
+	}
+	if at := s.reacted[target]; !at.IsZero() && now.Sub(at) < time.Hour {
 		return 0
 	}
 	recent := s.history[max(0, len(s.history)-60):]
@@ -405,9 +433,15 @@ func (s *Session) resolveActions(self int64, batch []messages.Message, feedback,
 
 func (s *Session) sendReact(self int64, a turnActions) {
 	if a.messageID != 0 && s.canSend() {
+		target := strconv.FormatInt(a.messageID, 10)
 		if _, err := s.Action(s.ctx, self, "set_msg_emoji_like", map[string]any{"message_id": a.messageID, "emoji_id": a.emojiID, "set": true}); err != nil {
+			if strings.Contains(err.Error(), "65002") {
+				s.markReacted(target)
+			}
 			s.Store.Warningf("贴表情失败: %v", err)
+			return
 		}
+		s.markReacted(target)
 	}
 }
 

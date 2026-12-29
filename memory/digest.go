@@ -20,6 +20,7 @@ import (
 	"autochat/plugins/nyaturingtest/clients"
 	"autochat/plugins/nyaturingtest/prompts"
 	"autochat/plugins/nyaturingtest/storage"
+	"autochat/plugins/nyaturingtest/webconsole"
 )
 
 // Invalidate 丢弃已加载的群记忆索引和黑话缓存，下次检索时从数据库重建。
@@ -143,6 +144,10 @@ func (index *Index) Maintain(ctx context.Context, model *clients.Client, bot str
 		}
 	}
 	stats.Notes, err = index.summarize(ctx, model, bot, "", group)
+	if err != nil && ctx.Err() == nil && webconsole.ErrorKind(err) == "invalid_json" {
+		index.Store.Warningf("群志结果无效，重试一次: %v", err)
+		stats.Notes, err = index.summarize(ctx, model, bot, "", group)
+	}
 	if err != nil {
 		stats.NotesFailed = true
 		failures = append(failures, fmt.Errorf("群志: %w", err))

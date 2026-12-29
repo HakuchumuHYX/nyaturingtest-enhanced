@@ -160,12 +160,13 @@ func calendarDay(t time.Time) time.Time {
 }
 
 type profile struct {
-	User     string `json:"user_id,omitempty"`
-	Name     string `json:"name"`
-	Affinity *int   `json:"affinity,omitempty"`
-	Relation string `json:"relation,omitempty"`
-	Summary  string `json:"summary"`
-	Days     *int   `json:"last_seen_days"`
+	User        string   `json:"user_id,omitempty"`
+	Name        string   `json:"name"`
+	Affinity    *int     `json:"affinity,omitempty"`
+	Relation    string   `json:"relation,omitempty"`
+	Summary     string   `json:"summary"`
+	Days        *int     `json:"last_seen_days"`
+	RecentNotes []string `json:"recent_notes,omitempty"`
 }
 
 func (s *Session) profiles(unread []messages.Message, now time.Time) []profile {
@@ -276,7 +277,7 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 		"bot_name": s.Role.Name, "appearance": s.Role.Appearance, "profile": s.Role.Profile,
 		"bottom_lines": s.Role.BottomLines, "self_life": state.Life, "self_in_group": state.Layer,
 		"presets": knowledge, "group_notes": state.Notes, "group_info": s.refreshGroupInfo(),
-		"related_profiles": profiles, "search_result": []string{}, "jargon": jargons, "threads": []string{},
+		"related_profiles": profiles, "search_result": []string{}, "jargon": jargons,
 		"summary": prompts.Limit(state.Summary, 1200), "missed": []string{}, "recent_msgs": recent,
 		"new_msgs": newMsgs, "new_msg_speakers": speakers, "time_info": prompts.TimeInfo(now),
 		"emotion":           emotion,

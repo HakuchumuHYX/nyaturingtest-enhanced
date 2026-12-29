@@ -72,7 +72,7 @@ func (s *Session) climb(self int64, after, before, previousLook time.Time) error
 		}
 		state := s.Snapshot()
 		fields := s.inputs(state, recent, batch, time.Now())
-		result, _, refs, err := s.askFeedback(self, state, batch, fields, false, previousLook)
+		result, refs, err := s.askFeedback(self, state, batch, fields, false, previousLook)
 		if err != nil {
 			return err
 		}

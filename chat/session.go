@@ -75,6 +75,7 @@ type Session struct {
 	state                        storage.State
 	history, processing, pending []messages.Message
 	partners                     map[string]bool
+	reacted                      map[string]time.Time
 	lastLook, mutedUntil         time.Time
 	groupInfoAt                  time.Time
 	groupInfo                    string
