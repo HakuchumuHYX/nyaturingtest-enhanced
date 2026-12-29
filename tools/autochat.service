@@ -4,6 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
+# 显式指定运行用户以注入 HOME，避免 update-calendar.sh 找不到 Go 模块缓存
+User=your-user
 WorkingDirectory=/path/to/autochat
 ExecStartPre=-/usr/bin/timeout -k 5s 65s /path/to/autochat/plugins/nyaturingtest/tools/update-calendar.sh
 ExecStart=/path/to/autochat/bin/autochat

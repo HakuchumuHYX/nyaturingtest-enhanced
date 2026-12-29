@@ -293,7 +293,7 @@ mkdir -p bin && go build -buildvcs=false -o bin/autochat ./cmd/autochat
 
 - **路径与宿主配置**：宿主读取 `config/config.json`（含 `listen`、`access_token`、`super_users`，`access_token` 留空关闭鉴权）；缺少 `plugins/nyaturingtest/config.json` 时宿主照常运行但跳过加载插件。可通过环境变量 `NYATURINGTEST_CONFIG_FILE` 和 `NYATURINGTEST_DATA_DIR` 覆盖插件配置与数据目录。
 - **OneBot 实现**：基础收发走标准 OneBot v11 接口；贴表情、戳一戳、拉取系统表情依赖扩展接口 `set_msg_emoji_like`、`group_poke`、`fetch_sys_faces`（开发基于 SnowLuma）。其他实现若不支持对应接口，仅该项报错打 warning，其余功能不受影响。
-- **节假日日历自动更新**：法定节假日与调休由 `github.com/6tail/lunar-go` 提供（用于时间描述、未来假期提示与冷场开话题时段判断）。`tools/update-calendar.sh` 在服务启动前仅检查并更新该依赖、重新编译二进制，失败时沿用现有产物启动；`tools/autochat.service` 为对应的 systemd 单元示例，部署时按实际路径调整。
+- **节假日日历自动更新**：法定节假日与调休由 `github.com/6tail/lunar-go` 提供（用于时间描述、未来假期提示与冷场开话题时段判断）。`tools/update-calendar.sh` 在服务启动前仅检查并更新该依赖、重新编译二进制，失败时沿用现有产物启动；`tools/autochat.service` 为对应的 systemd 单元示例，部署时按实际用户与路径调整。
 - **图片卡片渲染（可选）**：`查询记忆`、`群志`、`persona`、`status`、`token统计` 通过内置 `chromedp` 调用本机 Chromium 截图，推荐安装字体 Noto Serif CJK SC、Noto Sans CJK SC 与 LXGW WenKai（可通过 `playwright_browsers_path` 指定 Chromium 路径，留空走默认查找）。无 Chromium 时自动降级发送纯文本。
 
 ## 配置
