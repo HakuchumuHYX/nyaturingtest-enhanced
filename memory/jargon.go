@@ -32,15 +32,7 @@ const (
 	jargonMaxPerGroup = 300
 )
 
-var (
-	jargonThresholds = []int{3, 6, 10, 20, 40}
-	unwrapPrefixes   = []string{"[图片: ", "[表情包: ", "[卡片: "}
-	dropExact        = map[string]bool{
-		"[图片]": true, "[表情包]": true, "[表情]": true, "[语音]": true,
-		"[视频]": true, "[卡片]": true, "[合并转发]": true, "[回复]": true,
-	}
-	dropPrefixes = []string{"[图片#", "[表情包#", "[表情:", "[文件: "}
-)
+var jargonThresholds = []int{3, 6, 10, 20, 40}
 
 type jargonEntry struct {
 	Term      string
@@ -156,165 +148,8 @@ func maskJargonMatches(buf []byte, norm string) bool {
 	}
 }
 
-const (
-	replyDrop  = iota // 剔除引用，避免重复计词频
-	replyBody         // 展开引用原文，供看群命中黑话注入
-	replyQuote        // 保留简短「回复某人「…」」，供黑话推断保留因果语境
-)
-
-// findBracketEnd 返回从 start（指向 '['）开始的配对 ']' 下标；允许内部嵌套 '[...]'。
-func findBracketEnd(s string, start int) int {
-	depth := 0
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '[':
-			depth++
-		case ']':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-// findReplyEnd 返回从 bodyStart（紧跟 `: "`）开始、与外层 `[回复 ` 配对的 `"]` 下标。
-// 遇到嵌套引用时按深度匹配；若内层引用被截断导致深度未归零，退回到最后一次出现的 `"]`。
-func findReplyEnd(s string, bodyStart int) int {
-	depth, lastClose := 1, -1
-	for i := bodyStart; i < len(s); i++ {
-		if strings.HasPrefix(s[i:], "[回复 ") {
-			depth++
-			i += len("[回复 ") - 1
-			continue
-		}
-		if strings.HasPrefix(s[i:], `"]`) {
-			lastClose = i
-			depth--
-			if depth == 0 {
-				return i
-			}
-			i++
-		}
-	}
-	return lastClose
-}
-
-// stripNoiseMarkers 去掉系统方括号占位标记，展开图片/表情包/卡片/转发摘要，
-// 并按 reply 控制 `[回复 某人: "…"]` 的保留方式；不识别的方括号（如群名片）原样保留。
-func stripNoiseMarkers(text string, reply int) string {
-	var out strings.Builder
-	out.Grow(len(text))
-	for i := 0; i < len(text); {
-		if text[i] != '[' {
-			out.WriteByte(text[i])
-			i++
-			continue
-		}
-		rest := text[i:]
-		// 先处理引用标记，避免群名片自带方括号时被拆碎。
-		if strings.HasPrefix(rest, "[回复 ") {
-			if sep := strings.Index(rest, `: "`); sep > len("[回复 ") {
-				bodyStart := i + sep + len(`: "`)
-				if closeIdx := findReplyEnd(text, bodyStart); closeIdx >= bodyStart {
-					who := strings.TrimSpace(rest[len("[回复 "):sep])
-					body := text[bodyStart:closeIdx]
-					switch reply {
-					case replyBody:
-						out.WriteByte(' ')
-						out.WriteString(stripNoiseMarkers(body, replyBody))
-						out.WriteByte(' ')
-					case replyQuote:
-						cleaned := strings.Join(strings.Fields(stripNoiseMarkers(body, replyDrop)), " ")
-						if cleaned == "" {
-							cleaned = strings.Join(strings.Fields(stripNoiseMarkers(body, replyBody)), " ")
-						}
-						if cleaned == "" {
-							out.WriteByte(' ')
-						} else {
-							out.WriteString(" 回复")
-							out.WriteString(who)
-							out.WriteString("「")
-							out.WriteString(prompts.Limit(cleaned, 35))
-							out.WriteString("」 ")
-						}
-					default:
-						out.WriteByte(' ')
-					}
-					i = closeIdx + len(`"]`)
-					continue
-				}
-			}
-		}
-		// 展开图片/表情包/卡片描述（若因 800 字截断缺失右括号，仍剥掉头部前缀保留正文）。
-		unwrapped := false
-		for _, prefix := range unwrapPrefixes {
-			if !strings.HasPrefix(rest, prefix) {
-				continue
-			}
-			end := findBracketEnd(text, i)
-			if end < 0 {
-				out.WriteByte(' ')
-				out.WriteString(stripNoiseMarkers(text[i+len(prefix):], reply))
-				i = len(text)
-			} else {
-				out.WriteByte(' ')
-				out.WriteString(stripNoiseMarkers(text[i+len(prefix):end], reply))
-				out.WriteByte(' ')
-				i = end + 1
-			}
-			unwrapped = true
-			break
-		}
-		if unwrapped {
-			continue
-		}
-		// 展开合并转发摘要：[合并转发 N条（…）: 摘要]
-		if strings.HasPrefix(rest, "[合并转发 ") {
-			end := findBracketEnd(text, i)
-			innerEnd := end
-			if innerEnd < 0 {
-				innerEnd = len(text)
-			}
-			if _, body, ok := strings.Cut(text[i+1:innerEnd], ": "); ok {
-				out.WriteByte(' ')
-				out.WriteString(stripNoiseMarkers(body, reply))
-				out.WriteByte(' ')
-				if end < 0 {
-					i = len(text)
-				} else {
-					i = end + 1
-				}
-				continue
-			}
-		}
-		// 删除已知无正文占位标记与撤回后缀。
-		if end := findBracketEnd(text, i); end > i {
-			token := text[i : end+1]
-			drop := dropExact[token] || (strings.HasPrefix(token, "[该消息已被") && strings.HasSuffix(token, "撤回]"))
-			if !drop {
-				for _, prefix := range dropPrefixes {
-					if strings.HasPrefix(token, prefix) {
-						drop = true
-						break
-					}
-				}
-			}
-			if drop {
-				out.WriteByte(' ')
-				i = end + 1
-				continue
-			}
-		}
-		out.WriteByte(text[i])
-		i++
-	}
-	return out.String()
-}
-
 func cleanSnippetText(text string) string {
-	return strings.Join(strings.Fields(stripNoiseMarkers(text, replyQuote)), " ")
+	return strings.Join(strings.Fields(messages.StripMarkers(text, messages.ReplyQuote)), " ")
 }
 
 func isMemberSpeech(m messages.Message, bot string) bool {
@@ -323,12 +158,6 @@ func isMemberSpeech(m messages.Message, bot string) bool {
 
 func isContextSpeech(m messages.Message) bool {
 	return m.User != messages.GroupBot && !m.Action()
-}
-
-func isVisualOnlySticker(content string) bool {
-	trimmed := strings.TrimSpace(content)
-	return strings.HasPrefix(trimmed, "[表情包:") && strings.HasSuffix(trimmed, "]") &&
-		strings.Count(trimmed, "[") == 1 && !strings.Contains(trimmed, "配字")
 }
 
 func buildJargonSnippet(batch []messages.Message, idx int) string {
@@ -340,7 +169,7 @@ func buildJargonSnippet(batch []messages.Message, idx int) string {
 	var before []string
 	for j := idx - 1; j >= max(0, idx-5) && len(before) < 2; j-- {
 		m := batch[j]
-		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || messages.IsVisualOnlySticker(m.Content) {
 			continue
 		}
 		if text := cleanSnippetText(m.Content); text != "" {
@@ -352,7 +181,7 @@ func buildJargonSnippet(batch []messages.Message, idx int) string {
 	var after []string
 	for j := idx + 1; j < min(len(batch), idx+6) && len(after) < 2; j++ {
 		m := batch[j]
-		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || isVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || messages.IsVisualOnlySticker(m.Content) {
 			continue
 		}
 		if text := cleanSnippetText(m.Content); text != "" {
@@ -472,14 +301,14 @@ func (index *Index) MatchJargon(previous, unread []messages.Message) ([]string, 
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(stripNoiseMarkers(m.Content, replyBody))
+		buf.WriteString(messages.StripMarkers(m.Content, messages.ReplyBody))
 		buf.WriteByte('\n')
 	}
 	for _, m := range unread {
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(stripNoiseMarkers(m.Content, replyBody))
+		buf.WriteString(messages.StripMarkers(m.Content, messages.ReplyBody))
 		buf.WriteByte('\n')
 	}
 	lower := strings.ToLower(buf.String())
@@ -596,7 +425,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 				if !isMemberSpeech(m, bot) {
 					continue
 				}
-				lower := strings.ToLower(stripNoiseMarkers(m.Content, replyDrop))
+				lower := strings.ToLower(messages.StripMarkers(m.Content, messages.ReplyDrop))
 				if containsJargonTerm(lower, norm) {
 					found = true
 					if matchedAt.IsZero() || m.Time.Before(matchedAt) {
@@ -640,7 +469,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 		if !isMemberSpeech(m, bot) {
 			continue
 		}
-		lower := strings.ToLower(stripNoiseMarkers(m.Content, replyDrop))
+		lower := strings.ToLower(messages.StripMarkers(m.Content, messages.ReplyDrop))
 		if strings.TrimSpace(lower) == "" {
 			continue
 		}

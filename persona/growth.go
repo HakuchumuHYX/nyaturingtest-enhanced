@@ -49,7 +49,7 @@ type dayMessage struct {
 	author                      string
 	ref                         int
 	reply                       string
-	referenced                  bool
+	referenced, special         bool
 }
 
 // 保留消息内部的空格，用户输入的换行、角色标记和序号按正文显示。
@@ -81,9 +81,9 @@ func prepareMessages(batch []dayMessage, bot string) {
 		m := &batch[i]
 		switch {
 		case m.user == messages.GroupBot:
-			m.author = "【群里的bot】"
+			m.author, m.special = "【群里的bot】", true
 		case m.name == bot:
-			m.author = "【角色本人】"
+			m.author, m.special = "【角色本人】", true
 		default:
 			name := m.name
 			if m.user != "" {
@@ -104,12 +104,10 @@ func prepareMessages(batch []dayMessage, bot string) {
 				}
 			}
 		}
-		if quote, ok := strings.CutPrefix(m.content, "[回复 "); ok {
-			name, rest, open := strings.Cut(quote, `: "`)
-			text, reply, closed := strings.Cut(rest, `"]`)
+		if name, text, reply, ok := messages.ParseLeadingReply(m.content); ok {
 			ref := prior[source{name, text}]
-			if open && closed && ref > 0 && !strings.HasSuffix(text, "...") && !strings.Contains(reply, `"]`) {
-				m.ref, m.reply = ref, strings.TrimSpace(reply)
+			if ref > 0 && !strings.HasSuffix(text, "...") {
+				m.ref, m.reply = ref, reply
 				batch[ref-1].referenced = true
 			}
 		}
@@ -148,7 +146,7 @@ func (m dayMessage) plain() bool {
 func repeatEnd(batch []dayMessage, start int) int {
 	first := batch[start]
 	end := start + 1
-	if first.referenced || first.user == "" || strings.Contains(first.content, "[回复") {
+	if first.referenced || first.user == "" || messages.HasReply(first.content) {
 		return end
 	}
 	for end < len(batch) {
@@ -157,7 +155,7 @@ func repeatEnd(batch []dayMessage, start int) int {
 			break
 		}
 		// 动作、媒体、角色和同号程序的发言不能混入群友复读。
-		if (m.user != first.user || m.author != first.author) && (!first.plain() || strings.HasPrefix(first.author, "【") || strings.HasPrefix(m.author, "【")) {
+		if (m.user != first.user || m.author != first.author) && (!first.plain() || first.special || m.special) {
 			break
 		}
 		end++

@@ -11,12 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"autochat/plugins/nyaturingtest/memory"
+	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/storage"
 )
 
@@ -77,12 +77,8 @@ func (l *Library) cleanup(digest, ext string, sticker bool) error {
 
 // DeletePhoto 根据群消息里的 [图片: 描述] 标记删除本群相册中最近发送的对应照片。
 func (l *Library) DeletePhoto(group, content string) (bool, error) {
-	caption, ok := strings.CutPrefix(content, "[图片: ")
+	caption, ok := messages.ImageCaption(content)
 	if !ok {
-		return false, nil
-	}
-	caption, ok = strings.CutSuffix(caption, "]")
-	if !ok || caption == "" || strings.ContainsAny(caption, "[]") {
 		return false, nil
 	}
 	l.mediaMu.Lock()

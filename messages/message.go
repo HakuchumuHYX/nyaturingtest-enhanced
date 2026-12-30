@@ -376,3 +376,217 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 	m.Substantive = m.User != GroupBot && utf8.RuneCountInString(text) >= 4 && strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0
 	return m
 }
+
+// ReplyMode 控制 StripMarkers 对 `[回复 某人: "…"]` 标记的处理方式。
+type ReplyMode int
+
+const (
+	ReplyDrop  ReplyMode = iota // 剔除引用，避免重复计词频
+	ReplyBody                   // 展开引用原文，供看群命中黑话注入
+	ReplyQuote                  // 保留简短「回复某人「…」」，供黑话推断保留因果语境
+)
+
+var (
+	unwrapPrefixes = []string{"[图片: ", "[表情包: ", "[卡片: "}
+	dropExact      = map[string]bool{
+		"[图片]": true, "[表情包]": true, "[表情]": true, "[语音]": true,
+		"[视频]": true, "[卡片]": true, "[合并转发]": true, "[回复]": true,
+	}
+	dropPrefixes = []string{"[图片#", "[表情包#", "[表情:", "[文件: "}
+)
+
+// HasReply 判断消息正文是否包含引用标记。
+func HasReply(content string) bool {
+	return strings.Contains(content, "[回复 ") || strings.Contains(content, "[回复]")
+}
+
+// ParseLeadingReply 解析位于消息开头的 `[回复 某人: "原文"] 其余内容`，返回被回复人、原文与剩余正文。
+func ParseLeadingReply(content string) (who, quoted, rest string, ok bool) {
+	if !strings.HasPrefix(content, "[回复 ") {
+		return "", "", "", false
+	}
+	sep := strings.Index(content, `: "`)
+	if sep <= len("[回复 ") {
+		return "", "", "", false
+	}
+	bodyStart := sep + len(`: "`)
+	closeIdx := findReplyEnd(content, bodyStart)
+	if closeIdx < bodyStart {
+		return "", "", "", false
+	}
+	who = strings.TrimSpace(content[len("[回复 "):sep])
+	quoted = content[bodyStart:closeIdx]
+	rest = strings.TrimSpace(content[closeIdx+len(`"]`):])
+	return who, quoted, rest, true
+}
+
+// ImageCaption 提取整条 `[图片: 描述]` 消息里的纯图片描述；不匹配或含额外括号时返回 false。
+func ImageCaption(content string) (string, bool) {
+	caption, ok := strings.CutPrefix(content, "[图片: ")
+	if !ok {
+		return "", false
+	}
+	caption, ok = strings.CutSuffix(caption, "]")
+	if !ok || caption == "" || strings.ContainsAny(caption, "[]") {
+		return "", false
+	}
+	return caption, true
+}
+
+// IsVisualOnlySticker 判断消息是否为纯视觉、无配字的单张表情包描述。
+func IsVisualOnlySticker(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	return strings.HasPrefix(trimmed, "[表情包:") && strings.HasSuffix(trimmed, "]") &&
+		strings.Count(trimmed, "[") == 1 && !strings.Contains(trimmed, "配字")
+}
+
+// findBracketEnd 返回从 start（指向 '['）开始的配对 ']' 下标；允许内部嵌套 '[...]'。
+func findBracketEnd(s string, start int) int {
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// findReplyEnd 返回从 bodyStart（紧跟 `: "`）开始、与外层 `[回复 ` 配对的 `"]` 下标。
+// 遇到嵌套引用时按深度匹配；若内层引用被截断导致深度未归零，退回到最后一次出现的 `"]`。
+func findReplyEnd(s string, bodyStart int) int {
+	depth, lastClose := 1, -1
+	for i := bodyStart; i < len(s); i++ {
+		if strings.HasPrefix(s[i:], "[回复 ") {
+			depth++
+			i += len("[回复 ") - 1
+			continue
+		}
+		if strings.HasPrefix(s[i:], `"]`) {
+			lastClose = i
+			depth--
+			if depth == 0 {
+				return i
+			}
+			i++
+		}
+	}
+	return lastClose
+}
+
+// StripMarkers 去掉系统方括号占位标记，展开图片/表情包/卡片/转发摘要，
+// 并按 mode 控制 `[回复 某人: "…"]` 的保留方式；不识别的方括号（如群名片）原样保留。
+func StripMarkers(text string, mode ReplyMode) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] != '[' {
+			out.WriteByte(text[i])
+			i++
+			continue
+		}
+		rest := text[i:]
+		// 先处理引用标记，避免群名片自带方括号时被拆碎。
+		if strings.HasPrefix(rest, "[回复 ") {
+			if sep := strings.Index(rest, `: "`); sep > len("[回复 ") {
+				bodyStart := i + sep + len(`: "`)
+				if closeIdx := findReplyEnd(text, bodyStart); closeIdx >= bodyStart {
+					who := strings.TrimSpace(rest[len("[回复 "):sep])
+					body := text[bodyStart:closeIdx]
+					switch mode {
+					case ReplyBody:
+						out.WriteByte(' ')
+						out.WriteString(StripMarkers(body, ReplyBody))
+						out.WriteByte(' ')
+					case ReplyQuote:
+						cleaned := strings.Join(strings.Fields(StripMarkers(body, ReplyDrop)), " ")
+						if cleaned == "" {
+							cleaned = strings.Join(strings.Fields(StripMarkers(body, ReplyBody)), " ")
+						}
+						if cleaned == "" {
+							out.WriteByte(' ')
+						} else {
+							out.WriteString(" 回复")
+							out.WriteString(who)
+							out.WriteString("「")
+							out.WriteString(limitText(cleaned, 35))
+							out.WriteString("」 ")
+						}
+					default:
+						out.WriteByte(' ')
+					}
+					i = closeIdx + len(`"]`)
+					continue
+				}
+			}
+		}
+		// 展开图片/表情包/卡片描述（若因 800 字截断缺失右括号，仍剥掉头部前缀保留正文）。
+		unwrapped := false
+		for _, prefix := range unwrapPrefixes {
+			if !strings.HasPrefix(rest, prefix) {
+				continue
+			}
+			end := findBracketEnd(text, i)
+			if end < 0 {
+				out.WriteByte(' ')
+				out.WriteString(StripMarkers(text[i+len(prefix):], mode))
+				i = len(text)
+			} else {
+				out.WriteByte(' ')
+				out.WriteString(StripMarkers(text[i+len(prefix):end], mode))
+				out.WriteByte(' ')
+				i = end + 1
+			}
+			unwrapped = true
+			break
+		}
+		if unwrapped {
+			continue
+		}
+		// 展开合并转发摘要：[合并转发 N条（…）: 摘要]
+		if strings.HasPrefix(rest, "[合并转发 ") {
+			end := findBracketEnd(text, i)
+			innerEnd := end
+			if innerEnd < 0 {
+				innerEnd = len(text)
+			}
+			if _, body, ok := strings.Cut(text[i+1:innerEnd], ": "); ok {
+				out.WriteByte(' ')
+				out.WriteString(StripMarkers(body, mode))
+				out.WriteByte(' ')
+				if end < 0 {
+					i = len(text)
+				} else {
+					i = end + 1
+				}
+				continue
+			}
+		}
+		// 删除已知无正文占位标记与撤回后缀。
+		if end := findBracketEnd(text, i); end > i {
+			token := text[i : end+1]
+			drop := dropExact[token] || (strings.HasPrefix(token, "[该消息已被") && strings.HasSuffix(token, "撤回]"))
+			if !drop {
+				for _, prefix := range dropPrefixes {
+					if strings.HasPrefix(token, prefix) {
+						drop = true
+						break
+					}
+				}
+			}
+			if drop {
+				out.WriteByte(' ')
+				i = end + 1
+				continue
+			}
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return out.String()
+}
