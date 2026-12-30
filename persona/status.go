@@ -279,7 +279,7 @@ func (t *Timeline) activity(ctx context.Context, preset, bot string, now time.Ti
 		count(DISTINCT substr(m.time,1,16)) FILTER (WHERE m.time<?)
 		FROM nyabot_global_messages m JOIN nyabot_sessions s ON s.id=m.session_id
 		JOIN nyabot_enabled_groups g ON g.group_id=s.id
-		WHERE s.preset=? AND m.user_name=? AND m.time>=? AND `+storage.SpeechFilter,
+		WHERE s.preset=? AND m.user_name=? AND m.time>=? AND m.is_action=0`,
 		storage.Stamp(now.Add(-30*time.Minute)), storage.Stamp(now.Add(-30*time.Minute)), preset, bot, storage.Stamp(now.Add(-time.Hour))).Scan(&last, &recent, &earlier)
 	if err != nil {
 		return "", err

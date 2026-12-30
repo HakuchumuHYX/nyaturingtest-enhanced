@@ -111,9 +111,7 @@ func (m *Message) Recall(note string) {
 
 // Action 判断消息是否为通知、戳一戳、贴表情或照片提示等非真实发言。
 func (m Message) Action() bool {
-	// SQLite 只保存消息正文，照片失败通知重载后仍应排除在真实发言之外。
-	photoNote := m.User == "" && (m.Content == PhotoFailedNote || m.Content == PhotoBlockedNote)
-	return m.Notice || m.Poke || m.ReactionID != "" || photoNote
+	return m.Notice || m.Poke || m.ReactionID != ""
 }
 
 // Addresses 判断消息是否 @、回复或按名字/别名提到了角色。

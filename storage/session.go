@@ -11,9 +11,6 @@ import (
 	"autochat/plugins/nyaturingtest/messages"
 )
 
-// SpeechFilter 过滤掉贴表情和戳一戳等动作消息；m 是消息表别名。贴表情和戳一戳只记动作，表情包仍算发言。
-const SpeechFilter = `m.content NOT LIKE '[戳一戳: %' AND m.content NOT LIKE '[给%贴了表情:%'`
-
 // State 是一个群会话持久化的状态快照。
 type State struct {
 	Preset, Summary, Notes        string
@@ -94,16 +91,17 @@ func Reset(tx *sql.Tx, group string) error {
 
 // SaveMessage 按 (session_id, msg_id) 插入或更新全局消息记录。
 func SaveMessage(db *sql.DB, group string, m messages.Message) error {
-	_, err := db.Exec(`INSERT INTO nyabot_global_messages(session_id,msg_id,user_id,user_name,content,time,to_me)
-		VALUES (?,?,?,?,?,?,?) ON CONFLICT(session_id,msg_id) DO UPDATE SET
+	_, err := db.Exec(`INSERT INTO nyabot_global_messages(session_id,msg_id,user_id,user_name,content,time,to_me,is_action)
+		VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id,msg_id) DO UPDATE SET
 		content=excluded.content, user_name=excluded.user_name, user_id=excluded.user_id,
-		time=excluded.time, to_me=excluded.to_me`, group, m.ID, m.User, m.Name, m.Content, Stamp(m.Time), m.ToMe)
+		time=excluded.time, to_me=excluded.to_me, is_action=excluded.is_action`,
+		group, m.ID, m.User, m.Name, m.Content, Stamp(m.Time), m.ToMe, m.Action())
 	return err
 }
 
 // History 读取指定时间之前最近的 limit 条消息，按时间正序返回。
 func History(db sessionReader, group string, before time.Time, limit int) ([]messages.Message, error) {
-	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
+	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
 		FROM nyabot_global_messages WHERE session_id=? AND time<? ORDER BY time DESC,id DESC LIMIT ?`, group, Stamp(before), limit)
 	if err != nil {
 		return nil, err
@@ -125,7 +123,7 @@ func Missed(ctx context.Context, db *sql.DB, group string, after, before, read t
 	if read.After(after) {
 		after = read
 	}
-	rows, err := db.QueryContext(ctx, `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
+	rows, err := db.QueryContext(ctx, `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
 		FROM nyabot_global_messages WHERE session_id=? AND time>? AND time<? AND to_me=1
 		ORDER BY time DESC,id DESC LIMIT 5`, group, Stamp(after), Stamp(before))
 	if err != nil {
@@ -138,7 +136,7 @@ func Missed(ctx context.Context, db *sql.DB, group string, after, before, read t
 
 // MessageBatch 按时间正序读取一段消息，可限制条数和总字符数，但不拆开同一时刻的消息。
 func MessageBatch(ctx context.Context, db *sql.DB, group, after, before string, limit, chars int) ([]messages.Message, error) {
-	query := `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me
+	query := `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
 		FROM nyabot_global_messages WHERE session_id=? AND time>?`
 	args := []any{group, after}
 	if before != "" {
@@ -159,7 +157,7 @@ func readMessages(rows *sql.Rows, limit, chars int) ([]messages.Message, error) 
 	for rows.Next() {
 		var m messages.Message
 		var stamp string
-		if err := rows.Scan(&m.ID, &m.User, &m.Name, &m.Content, &stamp, &m.ToMe); err != nil {
+		if err := rows.Scan(&m.ID, &m.User, &m.Name, &m.Content, &stamp, &m.ToMe, &m.Notice); err != nil {
 			return nil, err
 		}
 		parsed, err := ParseTime(stamp)

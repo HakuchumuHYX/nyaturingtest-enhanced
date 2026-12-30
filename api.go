@@ -530,7 +530,7 @@ func (p *Plugin) groupActivity(group *chat.Session, name *string, day time.Time)
 		return item, err
 	}
 	spokeRows, err := p.DB.Query(`SELECT cast(m.time AS text) FROM nyabot_global_messages m
-		WHERE m.session_id=? AND m.user_name=? AND m.user_name<>'' AND m.time>=? AND `+storage.SpeechFilter+` ORDER BY m.time`,
+		WHERE m.session_id=? AND m.user_name=? AND m.user_name<>'' AND m.time>=? AND m.is_action=0 ORDER BY m.time`,
 		group.ID, group.Role.Name, since)
 	if err != nil {
 		return item, err

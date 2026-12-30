@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS "nyabot_global_messages" (
     "time" TIMESTAMP NOT NULL,
     "msg_id" VARCHAR(255) NOT NULL DEFAULT '',
     "session_id" VARCHAR(255) NOT NULL REFERENCES "nyabot_sessions" ("id") ON DELETE CASCADE,
-    to_me INTEGER NOT NULL DEFAULT 0
+    to_me INTEGER NOT NULL DEFAULT 0,
+    is_action INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS "nyabot_user_profiles" (
