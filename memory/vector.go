@@ -316,7 +316,7 @@ func Queries(unread []messages.Message) []string {
 	var queries []string
 	for i := len(unread) - 1; i >= 0 && len(queries) < 3; i-- {
 		m := unread[i]
-		text := strings.TrimSpace(m.Content)
+		text := strings.TrimSpace(m.Render())
 		if m.Substantive && text != "" && !slices.Contains(queries, text) {
 			queries = append(queries, text)
 		}

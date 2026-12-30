@@ -530,7 +530,7 @@ func (p *Plugin) groupActivity(group *chat.Session, name *string, day time.Time)
 		return item, err
 	}
 	spokeRows, err := p.DB.Query(`SELECT cast(m.time AS text) FROM nyabot_global_messages m
-		WHERE m.session_id=? AND m.user_name=? AND m.user_name<>'' AND m.time>=? AND m.is_action=0 ORDER BY m.time`,
+		WHERE m.session_id=? AND m.user_name=? AND m.user_name<>'' AND m.time>=? AND m.kind='message' ORDER BY m.time`,
 		group.ID, group.Role.Name, since)
 	if err != nil {
 		return item, err
@@ -696,7 +696,7 @@ func (p *Plugin) detail(s *chat.Session) (groupDetail, error) {
 	batch := s.RecentMessages()
 	list := make([]detailMessage, 0, len(batch))
 	for _, m := range batch {
-		list = append(list, detailMessage{TimeMs: m.Time.UnixMilli(), UserName: m.Name, Content: m.Content, Self: m.Name == s.Role.Name})
+		list = append(list, detailMessage{TimeMs: m.Time.UnixMilli(), UserName: m.Name, Content: m.Render(), Self: m.Name == s.Role.Name})
 	}
 	affinity, err := p.affinityTop(s.ID, now)
 	if err != nil {

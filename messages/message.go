@@ -2,9 +2,11 @@
 package messages
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,10 +28,105 @@ const (
 	PhotoBlockedNote = `[这张照片发不出去]`
 )
 
-// Picture 记录消息中一张图片或表情包的地址、占位标记和是否为引用内容。
+// Kind 区分普通发言与各类群动作/系统通知。
+const (
+	KindMessage  = "message"
+	KindReaction = "reaction"
+	KindPoke     = "poke"
+	KindNotice   = "notice"
+)
+
+// Part.Type 的固定取值，与入库 JSON 分段一一对应。
+const (
+	PartText    = "text"
+	PartAt      = "at"
+	PartReply   = "reply"
+	PartImage   = "image"
+	PartSticker = "sticker"
+	PartFace    = "face"
+	PartForward = "forward"
+	PartCard    = "card"
+	PartFile    = "file"
+	PartRecord  = "record"
+	PartVideo   = "video"
+	PartAction  = "action"
+)
+
+// ReplyMode 控制 PlainText 对引用分段的处理方式。
+type ReplyMode int
+
+const (
+	ReplyDrop  ReplyMode = iota // 跳过引用，避免重复计词频
+	ReplyBody                   // 展开引用原文，供看群命中黑话注入
+	ReplyQuote                  // 格式化为「回复某人「…」」，供黑话推断保留因果语境
+)
+
+// Part 是消息正文中的一个结构化分段。
+type Part struct {
+	Type   string `json:"type"`
+	Text   string `json:"text,omitempty"`
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Digest string `json:"digest,omitempty"`
+	Count  int    `json:"count,omitempty"`
+	Parts  []Part `json:"parts,omitempty"`
+}
+
+// MarshalParts 把分段列表序列化为紧凑、不转义 HTML 的 JSON 数组。
+func MarshalParts(parts []Part) (string, error) {
+	if len(parts) == 0 {
+		return "[]", nil
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(parts); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+// UnmarshalParts 把数据库里的 JSON 字符串反序列化为分段列表。
+func UnmarshalParts(raw string) ([]Part, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var parts []Part
+	if err := json.Unmarshal([]byte(raw), &parts); err != nil {
+		return nil, err
+	}
+	return parts, nil
+}
+
+// CloneParts 深拷贝分段切片（包含 reply 内嵌分段），避免异步回填时跨消息共享底层数组。
+func CloneParts(parts []Part) []Part {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := slices.Clone(parts)
+	for i := range out {
+		if len(out[i].Parts) > 0 {
+			out[i].Parts = CloneParts(out[i].Parts)
+		}
+	}
+	return out
+}
+
+// ActionParts 构造单段动作消息的分段列表。
+func ActionParts(text string) []Part {
+	if text == "" {
+		return nil
+	}
+	return []Part{{Type: PartAction, Text: text}}
+}
+
+// Picture 记录待异步识别的图片或表情包地址及其在 Message.Parts 中的位置。
 type Picture struct {
-	URL, Unique, Marker string
-	Sticker, Quoted     bool
+	URL, Unique string
+	Sticker     bool
+	Quoted      bool
+	PartIndex   int
+	QuoteIndex  int
 }
 
 // Kind 返回图片类别对应的中文标签。
@@ -40,44 +137,88 @@ func (p Picture) Kind() string {
 	return "图片"
 }
 
-// AddPicture 为图片生成占位标记并登记，返回插入正文的标记。
-func (m *Message) AddPicture(data gjson.Result, quoted bool) string {
-	pic := Picture{URL: data.Get("url").Str, Unique: data.Get("file_unique").String(), Sticker: data.Get("sub_type").Int() == 1, Quoted: quoted}
-	pic.Marker = "[" + pic.Kind() + "#" + uuid.NewString()[:8] + "]"
+// AddPicture 追加一条图片或表情包占位分段并登记异步描述任务。
+func (m *Message) AddPicture(data gjson.Result, quoted bool) {
+	sticker := data.Get("sub_type").Int() == 1
+	partType := PartImage
+	if sticker {
+		partType = PartSticker
+	}
+	idx := len(m.Parts)
+	m.Parts = append(m.Parts, Part{Type: partType})
+	pic := Picture{
+		URL:     data.Get("url").Str,
+		Unique:  data.Get("file_unique").String(),
+		Sticker: sticker,
+		Quoted:  quoted,
+	}
+	if quoted {
+		pic.QuoteIndex = idx
+	} else {
+		pic.PartIndex = idx
+	}
 	m.Pictures = append(m.Pictures, pic)
-	return pic.Marker
 }
 
-// ReplacePicture 把正文中的图片占位标记替换为最终描述；引用图片只更新完整正文。
-func (m *Message) ReplacePicture(pic Picture, text string) {
-	m.Content = strings.Replace(m.Content, pic.Marker, text, 1)
-	if !pic.Quoted {
-		m.OwnText = strings.Replace(m.OwnText, pic.Marker, text, 1)
+// SetPicture 按段下标回填图片/表情包描述与摘要；定位失败时返回 false。
+func (m *Message) SetPicture(pic Picture, text, digest string) bool {
+	var target *Part
+	if pic.Quoted {
+		if pic.PartIndex < 0 || pic.PartIndex >= len(m.Parts) {
+			return false
+		}
+		nested := m.Parts[pic.PartIndex].Parts
+		if pic.QuoteIndex < 0 || pic.QuoteIndex >= len(nested) {
+			return false
+		}
+		target = &nested[pic.QuoteIndex]
+	} else {
+		if pic.PartIndex < 0 || pic.PartIndex >= len(m.Parts) {
+			return false
+		}
+		target = &m.Parts[pic.PartIndex]
 	}
+	target.Text = text
+	if digest != "" {
+		target.Digest = digest
+	}
+	return true
 }
 
-// WithoutMarkers 返回去掉图片临时标记、改用类别占位的副本，供持久化和历史展示。
-// 临时标识只用于在线回填，重启后没有对应的描述任务。
-func (m Message) WithoutMarkers() Message {
-	for _, pic := range m.Pictures {
-		m.ReplacePicture(pic, "["+pic.Kind()+"]")
+// SetForward 回填第一条未展开合并转发分段的条数与摘要。
+func (m *Message) SetForward(count int, summary string) bool {
+	for i := range m.Parts {
+		if m.Parts[i].Type == PartForward && m.Parts[i].Text == "" {
+			m.Parts[i].Count = count
+			m.Parts[i].Text = summary
+			return true
+		}
 	}
-	return m
+	return false
 }
 
 // Message 是插件内部流转和入库的统一消息结构。
 type Message struct {
-	ForwardID, ReactionID, ReactionEmoji                  string
-	Reactors                                              []string
-	Pictures                                              []Picture
-	CaptionDone                                           chan struct{}
-	ID, User, Name                                        string
-	Content, OwnText                                      string
-	Time                                                  time.Time
-	ToMe, Poke, Notice, Forward, Substantive, OnlySticker bool
-	ReactionOwn                                           bool
-	Mentions                                              map[string]string
-	ReplyID                                               string
+	ID, User, Name        string
+	Kind                  string
+	ReplyID               string
+	Parts                 []Part
+	RecallNote            string
+	Time                  time.Time
+	ToMe                  bool
+	ForwardID, ReactionID string
+	ReactionEmoji         string
+	Reactors              []string
+	Pictures              []Picture
+	CaptionDone           chan struct{}
+	Forward, Substantive  bool
+	ReactionOwn           bool
+	Mentions              map[string]string
+}
+
+// MessageKind 返回规范化后的消息类型，空值默认为普通发言。
+func (m Message) MessageKind() string {
+	return cmp.Or(m.Kind, KindMessage)
 }
 
 // EnsureID 在缺少消息 ID 时生成随机 UUID。
@@ -97,21 +238,95 @@ func (m Message) PlatformID() string {
 	return m.ID
 }
 
-// Recall 在消息正文末尾附加撤回标注，保留原文以便知晓原内容与撤回操作人。
+// Recall 记录消息撤回标注，保留原分段内容不改写。
 func (m *Message) Recall(note string) {
-	if strings.HasSuffix(m.Content, note) {
-		return
-	}
-	if m.Content == "" {
-		m.Content = note
-		return
-	}
-	m.Content += " " + note
+	m.RecallNote = note
 }
 
-// Action 判断消息是否为通知、戳一戳、贴表情或照片提示等非真实发言。
+// Action 判断消息是否为通知、戳一戳或贴表情等非普通发言。
 func (m Message) Action() bool {
-	return m.Notice || m.Poke || m.ReactionID != ""
+	return m.Kind != "" && m.Kind != KindMessage
+}
+
+// HasReply 判断消息是否包含引用回复。
+func (m Message) HasReply() bool {
+	if m.ReplyID != "" {
+		return true
+	}
+	return slices.ContainsFunc(m.Parts, func(p Part) bool { return p.Type == PartReply })
+}
+
+// OnlySticker 判断消息是否仅包含表情包分段（忽略引用段）。
+func (m Message) OnlySticker() bool {
+	hasSticker := false
+	for _, p := range m.Parts {
+		switch p.Type {
+		case PartReply:
+			continue
+		case PartSticker:
+			hasSticker = true
+		case PartText:
+			if strings.TrimSpace(p.Text) != "" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasSticker
+}
+
+// IsVisualOnlySticker 判断消息是否为单张纯视觉、无配字的表情包。
+func (m Message) IsVisualOnlySticker() bool {
+	return len(m.Parts) == 1 && m.Parts[0].Type == PartSticker && !strings.Contains(m.Parts[0].Text, "配字")
+}
+
+// IsPlainText 判断消息是否为无媒体、无引用、未撤回的纯文本/@发言，供每日语料复读折叠判定。
+func (m Message) IsPlainText() bool {
+	if m.Action() || m.RecallNote != "" || len(m.Parts) == 0 {
+		return false
+	}
+	for _, p := range m.Parts {
+		if p.Type != PartText && p.Type != PartAt {
+			return false
+		}
+	}
+	return true
+}
+
+// PhotoDigest 返回单张图片消息的 sha1 摘要，供 /删图 精确匹配相册。
+func (m Message) PhotoDigest() string {
+	if len(m.Parts) == 1 && m.Parts[0].Type == PartImage {
+		return m.Parts[0].Digest
+	}
+	return ""
+}
+
+// Render 把结构化分段渲染为给 LLM 与日志展示的文本，并在末尾附加撤回标注。
+func (m Message) Render() string {
+	body := strings.TrimSpace(renderParts(m.Parts, true))
+	if m.RecallNote == "" {
+		return body
+	}
+	if body == "" {
+		return m.RecallNote
+	}
+	return body + " " + m.RecallNote
+}
+
+// OwnText 渲染除引用段以外的发送者自身内容。
+func (m Message) OwnText() string {
+	return strings.TrimSpace(renderParts(m.Parts, false))
+}
+
+// PlainText 提取消息纯文本与媒体描述，供黑话计词频、看群命中和搜索问题提取。
+func (m Message) PlainText(mode ReplyMode) string {
+	return plainTextParts(m.Parts, mode)
+}
+
+// SnippetText 格式化黑话上下文切片文本，保留「回复某人「…」」因果语境。
+func (m Message) SnippetText() string {
+	return strings.Join(strings.Fields(plainTextParts(m.Parts, ReplyQuote)), " ")
 }
 
 // Addresses 判断消息是否 @、回复或按名字/别名提到了角色。
@@ -122,9 +337,10 @@ func (m Message) Addresses(name string, aliases []string) bool {
 	if m.ToMe {
 		return true
 	}
+	own := strings.ToLower(m.OwnText())
 	for _, word := range append([]string{name}, aliases...) {
 		word = strings.ToLower(strings.TrimSpace(word))
-		if utf8.RuneCountInString(word) >= 2 && strings.Contains(strings.ToLower(m.OwnText), word) {
+		if utf8.RuneCountInString(word) >= 2 && strings.Contains(own, word) {
 			return true
 		}
 	}
@@ -149,11 +365,11 @@ func FaceName(id string, faces map[string]string) string {
 	return faces[id]
 }
 
-func cardText(card gjson.Result) string {
+func cardSummary(card gjson.Result) string {
 	if card.Type == gjson.String {
 		if !gjson.Valid(card.Str) {
 			log.Warn().Msg("卡片 JSON 解析失败")
-			return "[卡片]"
+			return ""
 		}
 		card = gjson.Parse(card.Str)
 	}
@@ -174,9 +390,9 @@ func cardText(card gjson.Result) string {
 	}
 	text := strings.TrimSpace(strings.Join(parts, " "))
 	if text == "" {
-		return "[卡片]"
+		return ""
 	}
-	return "[卡片: " + limitText(text, 120) + "]"
+	return limitText(text, 120)
 }
 
 func limitText(s string, limit int) string {
@@ -197,38 +413,165 @@ func limitText(s string, limit int) string {
 	return s
 }
 
-// SegmentText 把单个 OneBot 消息段转换为提示词中展示的文本占位。
-func SegmentText(kind string, data gjson.Result, faces map[string]string) string {
+func isBracketPlaceholder(s string) bool {
+	return strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")
+}
+
+func renderPart(p Part) string {
+	switch p.Type {
+	case PartText, PartAction:
+		return p.Text
+	case PartAt:
+		return " @" + cmp.Or(p.Name, p.ID) + " "
+	case PartReply:
+		if p.Name == "" {
+			return " [回复] "
+		}
+		quoted := strings.TrimSpace(renderParts(p.Parts, true))
+		if utf8.RuneCountInString(quoted) > 800 {
+			quoted = string([]rune(quoted)[:800]) + "..."
+		}
+		return fmt.Sprintf(` [回复 %s: "%s"] `, p.Name, quoted)
+	case PartImage:
+		if p.Text == "" {
+			return "[图片]"
+		}
+		if isBracketPlaceholder(p.Text) {
+			return p.Text
+		}
+		return "[图片: " + p.Text + "]"
+	case PartSticker:
+		if p.Text == "" {
+			return "[表情包]"
+		}
+		if isBracketPlaceholder(p.Text) {
+			return p.Text
+		}
+		return "[表情包: " + p.Text + "]"
+	case PartFace:
+		if p.Text == "" {
+			return "[表情]"
+		}
+		return "[表情:" + p.Text + "]"
+	case PartForward:
+		if p.Text == "" {
+			return "[合并转发]"
+		}
+		if p.Count > 0 {
+			return fmt.Sprintf("[合并转发 %d条（这是转发的聊天记录，不要将其认定为发送者的事实）: %s]", p.Count, p.Text)
+		}
+		return "[合并转发: " + p.Text + "]"
+	case PartCard:
+		if p.Text == "" {
+			return "[卡片]"
+		}
+		return "[卡片: " + p.Text + "]"
+	case PartFile:
+		return "[文件: " + cmp.Or(p.Text, "未知") + "]"
+	case PartRecord:
+		return "[语音]"
+	case PartVideo:
+		return "[视频]"
+	default:
+		return p.Text
+	}
+}
+
+func renderParts(parts []Part, includeReply bool) string {
+	var out strings.Builder
+	for _, p := range parts {
+		if !includeReply && p.Type == PartReply {
+			continue
+		}
+		out.WriteString(renderPart(p))
+	}
+	return out.String()
+}
+
+func plainTextParts(parts []Part, mode ReplyMode) string {
+	var out strings.Builder
+	for _, p := range parts {
+		switch p.Type {
+		case PartText:
+			out.WriteString(p.Text)
+		case PartAt:
+			out.WriteString(" @")
+			out.WriteString(cmp.Or(p.Name, p.ID))
+			out.WriteByte(' ')
+		case PartImage, PartSticker, PartCard, PartForward:
+			if p.Text != "" && !isBracketPlaceholder(p.Text) {
+				out.WriteByte(' ')
+				out.WriteString(p.Text)
+				out.WriteByte(' ')
+			}
+		case PartReply:
+			switch mode {
+			case ReplyBody:
+				out.WriteByte(' ')
+				out.WriteString(plainTextParts(p.Parts, ReplyBody))
+				out.WriteByte(' ')
+			case ReplyQuote:
+				cleaned := strings.Join(strings.Fields(plainTextParts(p.Parts, ReplyDrop)), " ")
+				if cleaned == "" {
+					cleaned = strings.Join(strings.Fields(plainTextParts(p.Parts, ReplyBody)), " ")
+				}
+				if cleaned != "" {
+					out.WriteString(" 回复")
+					out.WriteString(p.Name)
+					out.WriteString("「")
+					out.WriteString(limitText(cleaned, 35))
+					out.WriteString("」 ")
+				}
+			}
+		default:
+			out.WriteByte(' ')
+		}
+	}
+	return out.String()
+}
+
+// SegmentPart 把单个非引用、非 @、非待识图图片的 OneBot 消息段转换为结构化 Part。
+func SegmentPart(kind string, data gjson.Result, faces map[string]string) (Part, bool) {
 	switch kind {
 	case "text":
-		return data.Get("text").String()
-	case "json":
-		return cardText(data.Get("data"))
-	case "file":
-		return "[文件: " + cmp.Or(data.Get("name").Str, data.Get("file").Str, "未知") + "]"
-	case "forward":
-		return "[合并转发]"
-	case "record":
-		return "[语音]"
-	case "video":
-		return "[视频]"
-	case "face":
-		if name := FaceName(data.Get("id").String(), faces); name != "" {
-			return "[表情:" + name + "]"
+		text := data.Get("text").String()
+		if text == "" {
+			return Part{}, false
 		}
-		return "[表情]"
+		return Part{Type: PartText, Text: text}, true
+	case "json":
+		return Part{Type: PartCard, Text: cardSummary(data.Get("data"))}, true
+	case "file":
+		return Part{Type: PartFile, Text: cmp.Or(data.Get("name").Str, data.Get("file").Str, "未知")}, true
+	case "forward":
+		return Part{Type: PartForward}, true
+	case "record":
+		return Part{Type: PartRecord}, true
+	case "video":
+		return Part{Type: PartVideo}, true
+	case "face":
+		return Part{Type: PartFace, Text: FaceName(data.Get("id").String(), faces)}, true
 	case "dice":
-		return "[表情:骰子]"
+		return Part{Type: PartFace, Text: "骰子"}, true
 	case "rps":
-		return "[表情:包剪锤]"
+		return Part{Type: PartFace, Text: "包剪锤"}, true
 	case "image", "mface":
 		if data.Get("emoji_id").String() != "" {
 			if name := strings.Trim(data.Get("summary").Str, "[] "); name != "" {
-				return "[表情:" + name + "]"
+				return Part{Type: PartFace, Text: name}, true
 			}
 		}
 	}
-	return ""
+	return Part{}, false
+}
+
+// SegmentText 把单个 OneBot 消息段转换为展示文本占位，供合并转发预览节点复用。
+func SegmentText(kind string, data gjson.Result, faces map[string]string) string {
+	part, ok := SegmentPart(kind, data, faces)
+	if !ok {
+		return ""
+	}
+	return renderPart(part)
 }
 
 // Segments 读取事件的段数组；字符串格式（CQ 码）会先解析为段结构。
@@ -262,9 +605,15 @@ func autoAt(segments []gjson.Result, reply int, self string) int {
 	return -1
 }
 
-// Read 把 OneBot 消息事件解析为 Message，处理引用原文、@、图片占位、合并转发和发言实质判定。
+// Read 把 OneBot 消息事件解析为结构化 Message，处理引用原文、@、图片占位、合并转发和发言实质判定。
 func Read(event gjson.Result, botName string, segments []gjson.Result, faces, names map[string]string, original Message) Message {
-	m := Message{ID: event.Get("message_id").String(), User: event.Get("user_id").String(), Time: time.Now(), Mentions: map[string]string{}}
+	m := Message{
+		ID:       event.Get("message_id").String(),
+		User:     event.Get("user_id").String(),
+		Kind:     KindMessage,
+		Time:     time.Now(),
+		Mentions: map[string]string{},
+	}
 	self := event.Get("self_id").String()
 	if event.Get("post_type").Str == "message_sent" {
 		m.User, m.Name = GroupBot, "群里的bot"
@@ -281,15 +630,13 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 			}
 		}
 	}
-	var body, own, words strings.Builder
-	hasSticker, hasOther := false, false
+	var words strings.Builder
 	for i, seg := range segments {
 		if i == ignored {
 			continue
 		}
 		data := seg.Get("data")
 		kind := seg.Get("type").Str
-		text := SegmentText(kind, data, faces)
 		switch kind {
 		case "reply":
 			m.ReplyID = data.Get("id").String()
@@ -298,29 +645,32 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 			} else if original.User != "" && original.User != GroupBot {
 				m.Mentions[original.User] = original.Name
 			}
+			replyIdx := len(m.Parts)
 			if original.Name == "" {
-				body.WriteString(" [回复] ")
+				m.Parts = append(m.Parts, Part{Type: PartReply, ID: m.ReplyID})
 				continue
 			}
-			content := original.Content
-			pictures := original.Pictures
-			if utf8.RuneCountInString(content) > 800 {
-				content = string([]rune(content)[:800])
-				for _, pic := range original.Pictures {
-					if start := strings.Index(original.Content, pic.Marker); start >= 0 && start < len(content) && start+len(pic.Marker) > len(content) {
-						content = content[:start]
-					}
+			// 引用快照不二次嵌套 reply，同时同步重映射原消息中待识图的 QuoteIndex。
+			quotedParts := make([]Part, 0, len(original.Parts))
+			indexMap := make(map[int]int, len(original.Parts))
+			for idx, p := range original.Parts {
+				if p.Type == PartReply {
+					continue
 				}
-				pictures = make([]Picture, 0, len(original.Pictures))
-				for _, pic := range original.Pictures {
-					if strings.Contains(content, pic.Marker) {
-						pictures = append(pictures, pic)
-					}
-				}
-				content += "..."
+				indexMap[idx] = len(quotedParts)
+				quotedParts = append(quotedParts, Part{
+					Type: p.Type, Text: p.Text, ID: p.ID, Name: p.Name, Digest: p.Digest, Count: p.Count,
+				})
 			}
-			fmt.Fprintf(&body, ` [回复 %s: "%s"] `, original.Name, content)
-			m.Pictures = append(m.Pictures, pictures...)
+			m.Parts = append(m.Parts, Part{Type: PartReply, ID: m.ReplyID, Name: original.Name, Parts: quotedParts})
+			for _, pic := range original.Pictures {
+				if mapped, ok := indexMap[pic.QuoteIndex]; ok {
+					pic.Quoted = true
+					pic.PartIndex = replyIdx
+					pic.QuoteIndex = mapped
+					m.Pictures = append(m.Pictures, pic)
+				}
+			}
 			continue
 		case "at":
 			id := data.Get("qq").String()
@@ -335,258 +685,36 @@ func Read(event gjson.Result, botName string, segments []gjson.Result, faces, na
 				name = names[id]
 				m.Mentions[id] = name
 			}
-			text = " @" + name + " "
-			hasOther = true
+			m.Parts = append(m.Parts, Part{Type: PartAt, ID: id, Name: name})
+			continue
 		case "image":
-			if text == "" {
-				text = m.AddPicture(data, false)
-				if data.Get("sub_type").Int() == 1 {
-					hasSticker = true
-				} else {
-					words.WriteString(text)
-					hasOther = true
-				}
-			} else {
-				hasOther = true
+			if part, ok := SegmentPart(kind, data, faces); ok {
+				m.Parts = append(m.Parts, part)
+				continue
 			}
+			m.AddPicture(data, false)
+			if data.Get("sub_type").Int() != 1 {
+				words.WriteString("[图片]")
+			}
+			continue
 		case "forward":
 			if !m.Forward {
 				m.ForwardID = data.Get("id").String()
 				m.Forward = m.ForwardID != ""
 			}
-			words.WriteString(text)
-			hasOther = true
-		case "text", "json", "file":
-			words.WriteString(text)
-			if strings.TrimSpace(text) != "" {
-				hasOther = true
-			}
+			m.Parts = append(m.Parts, Part{Type: PartForward})
+			words.WriteString("[合并转发]")
+			continue
 		default:
-			if strings.TrimSpace(text) != "" {
-				hasOther = true
+			if part, ok := SegmentPart(kind, data, faces); ok {
+				m.Parts = append(m.Parts, part)
+				if kind == "text" || kind == "json" || kind == "file" {
+					words.WriteString(renderPart(part))
+				}
 			}
 		}
-		body.WriteString(text)
-		own.WriteString(text)
 	}
-	m.Content = strings.TrimSpace(body.String())
-	m.OwnText = strings.TrimSpace(own.String())
-	m.OnlySticker = hasSticker && !hasOther
 	text := strings.TrimSpace(words.String())
 	m.Substantive = m.User != GroupBot && utf8.RuneCountInString(text) >= 4 && strings.IndexFunc(text, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }) >= 0
 	return m
-}
-
-// ReplyMode 控制 StripMarkers 对 `[回复 某人: "…"]` 标记的处理方式。
-type ReplyMode int
-
-const (
-	ReplyDrop  ReplyMode = iota // 剔除引用，避免重复计词频
-	ReplyBody                   // 展开引用原文，供看群命中黑话注入
-	ReplyQuote                  // 保留简短「回复某人「…」」，供黑话推断保留因果语境
-)
-
-var (
-	unwrapPrefixes = []string{"[图片: ", "[表情包: ", "[卡片: "}
-	dropExact      = map[string]bool{
-		"[图片]": true, "[表情包]": true, "[表情]": true, "[语音]": true,
-		"[视频]": true, "[卡片]": true, "[合并转发]": true, "[回复]": true,
-	}
-	dropPrefixes = []string{"[图片#", "[表情包#", "[表情:", "[文件: "}
-)
-
-// HasReply 判断消息正文是否包含引用标记。
-func HasReply(content string) bool {
-	return strings.Contains(content, "[回复 ") || strings.Contains(content, "[回复]")
-}
-
-// ParseLeadingReply 解析位于消息开头的 `[回复 某人: "原文"] 其余内容`，返回被回复人、原文与剩余正文。
-func ParseLeadingReply(content string) (who, quoted, rest string, ok bool) {
-	if !strings.HasPrefix(content, "[回复 ") {
-		return "", "", "", false
-	}
-	sep := strings.Index(content, `: "`)
-	if sep <= len("[回复 ") {
-		return "", "", "", false
-	}
-	bodyStart := sep + len(`: "`)
-	closeIdx := findReplyEnd(content, bodyStart)
-	if closeIdx < bodyStart {
-		return "", "", "", false
-	}
-	who = strings.TrimSpace(content[len("[回复 "):sep])
-	quoted = content[bodyStart:closeIdx]
-	rest = strings.TrimSpace(content[closeIdx+len(`"]`):])
-	return who, quoted, rest, true
-}
-
-// ImageCaption 提取整条 `[图片: 描述]` 消息里的纯图片描述；不匹配或含额外括号时返回 false。
-func ImageCaption(content string) (string, bool) {
-	caption, ok := strings.CutPrefix(content, "[图片: ")
-	if !ok {
-		return "", false
-	}
-	caption, ok = strings.CutSuffix(caption, "]")
-	if !ok || caption == "" || strings.ContainsAny(caption, "[]") {
-		return "", false
-	}
-	return caption, true
-}
-
-// IsVisualOnlySticker 判断消息是否为纯视觉、无配字的单张表情包描述。
-func IsVisualOnlySticker(content string) bool {
-	trimmed := strings.TrimSpace(content)
-	return strings.HasPrefix(trimmed, "[表情包:") && strings.HasSuffix(trimmed, "]") &&
-		strings.Count(trimmed, "[") == 1 && !strings.Contains(trimmed, "配字")
-}
-
-// findBracketEnd 返回从 start（指向 '['）开始的配对 ']' 下标；允许内部嵌套 '[...]'。
-func findBracketEnd(s string, start int) int {
-	depth := 0
-	for i := start; i < len(s); i++ {
-		switch s[i] {
-		case '[':
-			depth++
-		case ']':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}
-
-// findReplyEnd 返回从 bodyStart（紧跟 `: "`）开始、与外层 `[回复 ` 配对的 `"]` 下标。
-// 遇到嵌套引用时按深度匹配；若内层引用被截断导致深度未归零，退回到最后一次出现的 `"]`。
-func findReplyEnd(s string, bodyStart int) int {
-	depth, lastClose := 1, -1
-	for i := bodyStart; i < len(s); i++ {
-		if strings.HasPrefix(s[i:], "[回复 ") {
-			depth++
-			i += len("[回复 ") - 1
-			continue
-		}
-		if strings.HasPrefix(s[i:], `"]`) {
-			lastClose = i
-			depth--
-			if depth == 0 {
-				return i
-			}
-			i++
-		}
-	}
-	return lastClose
-}
-
-// StripMarkers 去掉系统方括号占位标记，展开图片/表情包/卡片/转发摘要，
-// 并按 mode 控制 `[回复 某人: "…"]` 的保留方式；不识别的方括号（如群名片）原样保留。
-func StripMarkers(text string, mode ReplyMode) string {
-	var out strings.Builder
-	out.Grow(len(text))
-	for i := 0; i < len(text); {
-		if text[i] != '[' {
-			out.WriteByte(text[i])
-			i++
-			continue
-		}
-		rest := text[i:]
-		// 先处理引用标记，避免群名片自带方括号时被拆碎。
-		if strings.HasPrefix(rest, "[回复 ") {
-			if sep := strings.Index(rest, `: "`); sep > len("[回复 ") {
-				bodyStart := i + sep + len(`: "`)
-				if closeIdx := findReplyEnd(text, bodyStart); closeIdx >= bodyStart {
-					who := strings.TrimSpace(rest[len("[回复 "):sep])
-					body := text[bodyStart:closeIdx]
-					switch mode {
-					case ReplyBody:
-						out.WriteByte(' ')
-						out.WriteString(StripMarkers(body, ReplyBody))
-						out.WriteByte(' ')
-					case ReplyQuote:
-						cleaned := strings.Join(strings.Fields(StripMarkers(body, ReplyDrop)), " ")
-						if cleaned == "" {
-							cleaned = strings.Join(strings.Fields(StripMarkers(body, ReplyBody)), " ")
-						}
-						if cleaned == "" {
-							out.WriteByte(' ')
-						} else {
-							out.WriteString(" 回复")
-							out.WriteString(who)
-							out.WriteString("「")
-							out.WriteString(limitText(cleaned, 35))
-							out.WriteString("」 ")
-						}
-					default:
-						out.WriteByte(' ')
-					}
-					i = closeIdx + len(`"]`)
-					continue
-				}
-			}
-		}
-		// 展开图片/表情包/卡片描述（若因 800 字截断缺失右括号，仍剥掉头部前缀保留正文）。
-		unwrapped := false
-		for _, prefix := range unwrapPrefixes {
-			if !strings.HasPrefix(rest, prefix) {
-				continue
-			}
-			end := findBracketEnd(text, i)
-			if end < 0 {
-				out.WriteByte(' ')
-				out.WriteString(StripMarkers(text[i+len(prefix):], mode))
-				i = len(text)
-			} else {
-				out.WriteByte(' ')
-				out.WriteString(StripMarkers(text[i+len(prefix):end], mode))
-				out.WriteByte(' ')
-				i = end + 1
-			}
-			unwrapped = true
-			break
-		}
-		if unwrapped {
-			continue
-		}
-		// 展开合并转发摘要：[合并转发 N条（…）: 摘要]
-		if strings.HasPrefix(rest, "[合并转发 ") {
-			end := findBracketEnd(text, i)
-			innerEnd := end
-			if innerEnd < 0 {
-				innerEnd = len(text)
-			}
-			if _, body, ok := strings.Cut(text[i+1:innerEnd], ": "); ok {
-				out.WriteByte(' ')
-				out.WriteString(StripMarkers(body, mode))
-				out.WriteByte(' ')
-				if end < 0 {
-					i = len(text)
-				} else {
-					i = end + 1
-				}
-				continue
-			}
-		}
-		// 删除已知无正文占位标记与撤回后缀。
-		if end := findBracketEnd(text, i); end > i {
-			token := text[i : end+1]
-			drop := dropExact[token] || (strings.HasPrefix(token, "[该消息已被") && strings.HasSuffix(token, "撤回]"))
-			if !drop {
-				for _, prefix := range dropPrefixes {
-					if strings.HasPrefix(token, prefix) {
-						drop = true
-						break
-					}
-				}
-			}
-			if drop {
-				out.WriteByte(' ')
-				i = end + 1
-				continue
-			}
-		}
-		out.WriteByte(text[i])
-		i++
-	}
-	return out.String()
 }

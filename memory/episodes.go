@@ -367,7 +367,7 @@ func (index *Index) latestNames(ctx context.Context) (map[string]string, error) 
 func (index *Index) digestBatch(ctx context.Context, client *clients.Client, bot, notes string, batch []messages.Message, advance func(*sql.Tx) error) error {
 	var payload []episodeMessage
 	for i, m := range batch {
-		payload = append(payload, episodeMessage{Index: i, Name: m.Name, User: m.User, Time: m.Time.Format("01-02 15:04"), Content: prompts.Limit(m.Content, 300)})
+		payload = append(payload, episodeMessage{Index: i, Name: m.Name, User: m.User, Time: m.Time.Format("01-02 15:04"), Content: prompts.Limit(m.Render(), 300)})
 	}
 	names, err := index.latestNames(ctx)
 	if err != nil {

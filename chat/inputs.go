@@ -105,7 +105,7 @@ func groupHeat(history []messages.Message, bot string, now time.Time) string {
 		if !m.Time.After(now.Add(-15 * time.Minute)) {
 			continue
 		}
-		if m.Name == bot && m.ReactionID != "" {
+		if m.Name == bot && m.Kind == messages.KindReaction {
 			reacts++
 			continue
 		}
@@ -228,7 +228,7 @@ func recentMessages(previous []messages.Message) []promptMessage {
 	remaining := 2400
 	for i := len(previous) - 1; i >= 0 && remaining > 0 && len(recent) < 20; i-- {
 		m := previous[i]
-		content := prompts.Limit(m.Content, remaining)
+		content := prompts.Limit(m.Render(), remaining)
 		recent = append(recent, promptMessage{Time: m.Time.Format("15:04"), Name: m.Name, Content: content})
 		remaining -= utf8.RuneCountInString(content)
 	}
@@ -253,7 +253,7 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 	newMsgs := []promptMessage{}
 	speakers := []speaker{}
 	for i, m := range unread {
-		newMsgs = append(newMsgs, promptMessage{Index: new(i), Time: m.Time.Format("15:04"), ID: m.User, Name: m.Name, Content: m.Content})
+		newMsgs = append(newMsgs, promptMessage{Index: new(i), Time: m.Time.Format("15:04"), ID: m.User, Name: m.Name, Content: m.Render()})
 		speakers = append(speakers, speaker{i, m.User, m.Name, m.Mentions})
 	}
 	s.mu.Lock()
@@ -262,7 +262,7 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 	replies := []string{}
 	for _, m := range history[max(0, len(history)-20):] {
 		if m.Name == s.Role.Name && !m.Action() {
-			replies = append(replies, m.Content)
+			replies = append(replies, m.Render())
 		}
 	}
 	m := settle(state, now)

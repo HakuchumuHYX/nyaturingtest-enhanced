@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,10 +22,7 @@ import (
 	"autochat/plugins/nyaturingtest/storage"
 )
 
-var (
-	messageMarker = regexp.MustCompile(`\[[^\]]*\]`)
-	errAway       = errors.New("角色已离开，暂停本轮看群")
-)
+var errAway = errors.New("角色已离开，暂停本轮看群")
 
 type llmCallError struct{ err error }
 
@@ -44,7 +40,7 @@ func (s *Session) decide(unread []messages.Message, now time.Time, state storage
 			return "relevant", .3, 0
 		}
 		conversation = conversation || s.partners[m.User]
-		poke = poke || m.Poke && m.ToMe
+		poke = poke || m.Kind == messages.KindPoke && m.ToMe
 	}
 	count := unreadCount(unread, s.Role.Name)
 	if count == 0 {
@@ -167,7 +163,7 @@ func (s *Session) chatMessages(fields map[string]any, previous, unread []message
 	items := make([]chatMessage, len(unread))
 	for i, m := range unread {
 		id := m.PlatformID()
-		items[i] = chatMessage{id, m.Name, m.Content}
+		items[i] = chatMessage{id, m.Name, m.Render()}
 	}
 	fields["new_msgs"] = items
 	if focus < 0 {
@@ -192,7 +188,7 @@ func unreadStart(history []messages.Message, read time.Time) int {
 	chars := 0
 	for start > 0 && len(history)-start < 60 {
 		m := history[start-1]
-		chars += utf8.RuneCountInString(m.Content)
+		chars += utf8.RuneCountInString(m.Render())
 		if !m.Time.After(read) || chars > 6000 && start < len(history) {
 			break
 		}
@@ -236,8 +232,8 @@ func (s *Session) process(history, incoming []messages.Message, self int64) time
 	if current.Get("mode").Str == "away" {
 		var calls []string
 		for _, m := range incoming {
-			if m.Name != s.Role.Name && (m.Addresses(s.Role.Name, s.Role.Aliases) || m.Poke && m.ToMe) {
-				calls = append(calls, m.Time.Format("15:04 ")+m.Name+"："+prompts.Limit(m.Content, 100))
+			if m.Name != s.Role.Name && (m.Addresses(s.Role.Name, s.Role.Aliases) || m.Kind == messages.KindPoke && m.ToMe) {
+				calls = append(calls, m.Time.Format("15:04 ")+m.Name+"："+prompts.Limit(m.Render(), 100))
 			}
 		}
 		if len(calls) > 0 {
@@ -385,7 +381,7 @@ func (s *Session) observeTurn(self int64, state storage.State, history, unread [
 	actions := s.resolveActions(self, unread, feedback, reactResult, time.Now())
 	var focusText string
 	if focus >= 0 {
-		focusText = unread[focus].Name + ": " + prompts.Prefix(unread[focus].Content, 100)
+		focusText = unread[focus].Name + ": " + prompts.Prefix(unread[focus].Render(), 100)
 	}
 	count := unreadCount(unread, s.Role.Name)
 	s.Store.Record(`INSERT INTO autochat_looks(created_at_ms,group_id,trigger,unread,willing,threshold,self_share,
@@ -483,7 +479,7 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 		}
 		var lines []string
 		for _, m := range older {
-			lines = append(lines, fmt.Sprintf("[%s] %s: %s", m.Time.Format("15:04"), m.Name, m.Content))
+			lines = append(lines, fmt.Sprintf("[%s] %s: %s", m.Time.Format("15:04"), m.Name, m.Render()))
 		}
 		if len(lines) > 0 {
 			fields["recalled_history"] = prompts.Limit(strings.Join(lines, "\n"), 1200)
@@ -492,7 +488,7 @@ func (s *Session) respondTurn(self int64, turn turnContext) {
 	if query := strings.TrimSpace(feedback.Get("web_query").Str); query != "" && s.Searcher.Enabled() {
 		question := ""
 		if focus >= 0 {
-			question = strings.TrimSpace(messageMarker.ReplaceAllString(unread[focus].Content, ""))
+			question = strings.TrimSpace(unread[focus].PlainText(messages.ReplyDrop))
 		}
 		lines, err := s.Searcher.Search(s.ctx, s.ID, query, question)
 		if err != nil {
@@ -655,7 +651,7 @@ func (s *Session) photoProblem(err error) {
 	case !errors.Is(err, images.MissingPortrait):
 		s.photoReady = time.Now().Add(10 * time.Minute)
 	}
-	if err := s.RecordAction(messages.Message{Name: s.Role.Name, Content: note, Notice: true, Time: time.Now()}); err != nil {
+	if err := s.RecordAction(messages.Message{Name: s.Role.Name, Kind: messages.KindNotice, Parts: messages.ActionParts(note), Time: time.Now()}); err != nil {
 		s.Store.Warningf("保存照片提示失败: %v", err)
 	}
 }
@@ -782,11 +778,18 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 		}
 		return true, false, err
 	}
+	var parts []messages.Part
+	if content != "" {
+		parts = append(parts, messages.Part{Type: messages.PartText, Text: content})
+	}
 	if len(media.Data) > 0 {
-		if media.Kind != "sticker" {
+		partType := messages.PartImage
+		if media.Kind == "sticker" {
+			partType = messages.PartSticker
+		} else {
 			s.photoTimes = append(s.photoTimes, time.Now())
 		}
-		content += mediaText(media)
+		parts = append(parts, messages.Part{Type: partType, Text: media.Caption, Digest: media.Digest})
 		if err := s.Images.Sent(s.ctx, s.ID, s.Snapshot().Preset, media); err != nil {
 			s.Store.Warningf("登记媒体失败: %v", err)
 		}
@@ -794,7 +797,15 @@ func (s *Session) sendOne(self int64, content, target string, media images.Media
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.state.Spoke = time.Now()
-	m := messages.Message{ID: id, Name: s.Role.Name, User: strconv.FormatInt(self, 10), Content: content, Time: s.state.Spoke}
+	m := messages.Message{
+		ID:      id,
+		Name:    s.Role.Name,
+		User:    strconv.FormatInt(self, 10),
+		Kind:    messages.KindMessage,
+		ReplyID: target,
+		Parts:   parts,
+		Time:    s.state.Spoke,
+	}
 	if err := s.remember(m); err != nil {
 		return true, true, err
 	}

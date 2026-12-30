@@ -16,7 +16,6 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"autochat/plugins/nyaturingtest/memory"
-	"autochat/plugins/nyaturingtest/messages"
 	"autochat/plugins/nyaturingtest/storage"
 )
 
@@ -75,24 +74,23 @@ func (l *Library) cleanup(digest, ext string, sticker bool) error {
 	return nil
 }
 
-// DeletePhoto 根据群消息里的 [图片: 描述] 标记删除本群相册中最近发送的对应照片。
-func (l *Library) DeletePhoto(group, content string) (bool, error) {
-	caption, ok := messages.ImageCaption(content)
-	if !ok {
+// DeletePhoto 按照片摘要删除本群相册中对应的一条记录。
+func (l *Library) DeletePhoto(group, digest string) (bool, error) {
+	if digest == "" {
 		return false, nil
 	}
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
-	var digest string
-	err := l.DB.QueryRow(`DELETE FROM nyabot_photos WHERE id=(SELECT id FROM nyabot_photos WHERE caption=?
-		AND preset=(SELECT preset FROM nyabot_sessions WHERE id=?) ORDER BY last_sent_at DESC,id DESC LIMIT 1) RETURNING digest`, caption, group).Scan(&digest)
+	var deleted string
+	err := l.DB.QueryRow(`DELETE FROM nyabot_photos WHERE id=(SELECT id FROM nyabot_photos WHERE digest=?
+		AND preset=(SELECT preset FROM nyabot_sessions WHERE id=?) ORDER BY last_sent_at DESC,id DESC LIMIT 1) RETURNING digest`, digest, group).Scan(&deleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return true, l.cleanup(digest, "jpg", false)
+	return true, l.cleanup(deleted, "jpg", false)
 }
 
 const embedBatchSize = 32

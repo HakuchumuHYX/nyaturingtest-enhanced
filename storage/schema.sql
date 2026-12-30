@@ -16,14 +16,16 @@ CREATE TABLE IF NOT EXISTS "nyabot_sessions" (
 
 CREATE TABLE IF NOT EXISTS "nyabot_global_messages" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
-    "user_name" VARCHAR(255) NOT NULL,
-    "user_id" VARCHAR(255) NOT NULL DEFAULT '',
-    "content" TEXT NOT NULL,
-    "time" TIMESTAMP NOT NULL,
-    "msg_id" VARCHAR(255) NOT NULL DEFAULT '',
     "session_id" VARCHAR(255) NOT NULL REFERENCES "nyabot_sessions" ("id") ON DELETE CASCADE,
-    to_me INTEGER NOT NULL DEFAULT 0,
-    is_action INTEGER NOT NULL DEFAULT 0
+    "msg_id" VARCHAR(255) NOT NULL DEFAULT '',
+    "user_id" VARCHAR(255) NOT NULL DEFAULT '',
+    "user_name" VARCHAR(255) NOT NULL,
+    "kind" VARCHAR(16) NOT NULL DEFAULT 'message',
+    "reply_to" VARCHAR(255) NOT NULL DEFAULT '',
+    "parts" TEXT NOT NULL DEFAULT '[]',
+    "recall_note" TEXT NOT NULL DEFAULT '',
+    "time" TIMESTAMP NOT NULL,
+    "to_me" INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS "nyabot_user_profiles" (

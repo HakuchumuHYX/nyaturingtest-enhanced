@@ -91,18 +91,36 @@ func Reset(tx *sql.Tx, group string) error {
 
 // SaveMessage 按 (session_id, msg_id) 插入或更新全局消息记录。
 func SaveMessage(db *sql.DB, group string, m messages.Message) error {
-	_, err := db.Exec(`INSERT INTO nyabot_global_messages(session_id,msg_id,user_id,user_name,content,time,to_me,is_action)
-		VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(session_id,msg_id) DO UPDATE SET
-		content=excluded.content, user_name=excluded.user_name, user_id=excluded.user_id,
-		time=excluded.time, to_me=excluded.to_me, is_action=excluded.is_action`,
-		group, m.ID, m.User, m.Name, m.Content, Stamp(m.Time), m.ToMe, m.Action())
+	raw, err := messages.MarshalParts(m.Parts)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO nyabot_global_messages(session_id,msg_id,user_id,user_name,kind,reply_to,parts,recall_note,time,to_me)
+		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(session_id,msg_id) DO UPDATE SET
+		user_name=excluded.user_name, user_id=excluded.user_id, kind=excluded.kind,
+		reply_to=excluded.reply_to, parts=excluded.parts, recall_note=excluded.recall_note,
+		time=excluded.time, to_me=excluded.to_me`,
+		group, m.ID, m.User, m.Name, m.MessageKind(), m.ReplyID, raw, m.RecallNote, Stamp(m.Time), m.ToMe)
 	return err
 }
 
 // History 读取指定时间之前最近的 limit 条消息，按时间正序返回。
 func History(db sessionReader, group string, before time.Time, limit int) ([]messages.Message, error) {
-	rows, err := db.Query(`SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
+	rows, err := db.Query(`SELECT msg_id,user_id,user_name,kind,reply_to,parts,recall_note,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time<? ORDER BY time DESC,id DESC LIMIT ?`, group, Stamp(before), limit)
+	if err != nil {
+		return nil, err
+	}
+	items, err := readMessages(rows, 0, 0)
+	slices.Reverse(items)
+	return items, err
+}
+
+// UserRecent 读取群友最近 limit 条普通发言，按时间正序返回。
+func UserRecent(db sessionReader, group, user string, limit int) ([]messages.Message, error) {
+	rows, err := db.Query(`SELECT msg_id,user_id,user_name,kind,reply_to,parts,recall_note,cast(time as text),to_me
+		FROM nyabot_global_messages WHERE session_id=? AND user_id=? AND kind='message'
+		ORDER BY time DESC,id DESC LIMIT ?`, group, user, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +141,7 @@ func Missed(ctx context.Context, db *sql.DB, group string, after, before, read t
 	if read.After(after) {
 		after = read
 	}
-	rows, err := db.QueryContext(ctx, `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
+	rows, err := db.QueryContext(ctx, `SELECT msg_id,user_id,user_name,kind,reply_to,parts,recall_note,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time>? AND time<? AND to_me=1
 		ORDER BY time DESC,id DESC LIMIT 5`, group, Stamp(after), Stamp(before))
 	if err != nil {
@@ -136,7 +154,7 @@ func Missed(ctx context.Context, db *sql.DB, group string, after, before, read t
 
 // MessageBatch 按时间正序读取一段消息，可限制条数和总字符数，但不拆开同一时刻的消息。
 func MessageBatch(ctx context.Context, db *sql.DB, group, after, before string, limit, chars int) ([]messages.Message, error) {
-	query := `SELECT msg_id,user_id,user_name,content,cast(time as text),to_me,is_action
+	query := `SELECT msg_id,user_id,user_name,kind,reply_to,parts,recall_note,cast(time as text),to_me
 		FROM nyabot_global_messages WHERE session_id=? AND time>?`
 	args := []any{group, after}
 	if before != "" {
@@ -156,36 +174,50 @@ func readMessages(rows *sql.Rows, limit, chars int) ([]messages.Message, error) 
 	size := 0
 	for rows.Next() {
 		var m messages.Message
-		var stamp string
-		if err := rows.Scan(&m.ID, &m.User, &m.Name, &m.Content, &stamp, &m.ToMe, &m.Notice); err != nil {
+		var rawParts, stamp string
+		if err := rows.Scan(&m.ID, &m.User, &m.Name, &m.Kind, &m.ReplyID, &rawParts, &m.RecallNote, &stamp, &m.ToMe); err != nil {
 			return nil, err
 		}
+		parts, err := messages.UnmarshalParts(rawParts)
+		if err != nil {
+			return nil, err
+		}
+		m.Parts = parts
 		parsed, err := ParseTime(stamp)
 		if err != nil {
 			return nil, err
 		}
 		// 进度只存时间，边界同一时刻的消息必须一起提交。
 		if chars > 0 {
-			size += utf8.RuneCountInString(m.Content)
+			size += utf8.RuneCountInString(m.Render())
 		}
 		full := limit > 0 && len(out) >= limit || chars > 0 && size > chars
 		if full && len(out) > 0 && !parsed.Equal(out[len(out)-1].Time) {
 			break
 		}
 		m.Time = parsed
-		m.OwnText = m.Content
 		out = append(out, m)
 	}
 	return out, rows.Err()
 }
 
-// Original 从全局消息表读取原始消息内容；找不到时返回 false。
+// Original 从全局消息表读取原始消息记录；找不到时返回 false。
 func Original(db *sql.DB, group, id string) (messages.Message, bool, error) {
 	var m messages.Message
-	err := db.QueryRow(`SELECT user_id,user_name,content FROM nyabot_global_messages WHERE session_id=? AND msg_id=?`, group, id).
-		Scan(&m.User, &m.Name, &m.Content)
+	var rawParts string
+	err := db.QueryRow(`SELECT user_id,user_name,kind,reply_to,parts,recall_note
+		FROM nyabot_global_messages WHERE session_id=? AND msg_id=?`, group, id).
+		Scan(&m.User, &m.Name, &m.Kind, &m.ReplyID, &rawParts, &m.RecallNote)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, false, nil
 	}
-	return m, err == nil, err
+	if err != nil {
+		return m, false, err
+	}
+	parts, err := messages.UnmarshalParts(rawParts)
+	if err != nil {
+		return m, false, err
+	}
+	m.Parts = parts
+	return m, true, nil
 }

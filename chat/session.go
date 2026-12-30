@@ -349,16 +349,16 @@ func (s *Session) messageBatches() [][]messages.Message {
 	return [][]messages.Message{s.history, s.processing, s.pending}
 }
 
-// RecentContent 从最近 20 条消息中查找指定消息的正文。
-func (s *Session) RecentContent(id string) (string, bool) {
+// RecentMessage 从最近 20 条消息中查找指定消息。
+func (s *Session) RecentMessage(id string) (messages.Message, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, m := range s.history[max(0, len(s.history)-20):] {
 		if m.ID == id {
-			return m.Content, true
+			return m, true
 		}
 	}
-	return "", false
+	return messages.Message{}, false
 }
 
 // HasSent 等待在途发送写入历史后，检查指定消息 ID 是否已存在于当前会话。
@@ -434,19 +434,14 @@ func (s *Session) Recall(id, note string) error {
 			}
 		}
 	}
-	_, err := s.DB.Exec(`UPDATE nyabot_global_messages
-		SET content = CASE
-			WHEN content = '' THEN ?
-			WHEN substr(content, -length(?)) = ? THEN content
-			ELSE content || ' ' || ?
-		END
-		WHERE session_id=? AND msg_id=?`, note, note, note, note, s.ID, id)
+	_, err := s.DB.Exec(`UPDATE nyabot_global_messages SET recall_note=? WHERE session_id=? AND msg_id=?`,
+		note, s.ID, id)
 	return err
 }
 
 func (s *Session) remember(m messages.Message) error {
 	m.EnsureID()
-	err := storage.SaveMessage(s.DB, s.ID, m.WithoutMarkers())
+	err := storage.SaveMessage(s.DB, s.ID, m)
 	s.history = append(s.history, m)
 	slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })
 	if len(s.history) > 200 {
@@ -463,7 +458,7 @@ func (s *Session) worker() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		for _, m := range append(s.processing, s.pending...) {
-			if err := s.remember(m.WithoutMarkers()); err != nil {
+			if err := s.remember(m); err != nil {
 				s.Store.Warningf("群 %s: %v", s.ID, err)
 			}
 		}

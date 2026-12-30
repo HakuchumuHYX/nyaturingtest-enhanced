@@ -126,7 +126,8 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 	for _, batch := range s.messageBatches() {
 		for _, item := range batch {
 			if item.ID == id {
-				stored = item.WithoutMarkers()
+				stored = item
+				stored.Parts = messages.CloneParts(item.Parts)
 				stored.Pictures = nil
 				break
 			}
@@ -161,22 +162,37 @@ func (s *Session) original(self int64, id string, faces map[string]string) messa
 			uid, name = messages.GroupBot, "群里的bot"
 		}
 	}
-	result := messages.Message{User: uid, Name: name}
+	result := messages.Message{User: uid, Name: name, Kind: messages.KindMessage}
 	content := source.Get("message")
 	if content.Type == gjson.String {
-		result.Content = content.Str
+		if content.Str != "" {
+			result.Parts = []messages.Part{{Type: messages.PartText, Text: content.Str}}
+		}
 		return result
 	}
 	for _, seg := range content.Array() {
 		kind, data := seg.Get("type").Str, seg.Get("data")
-		text := messages.SegmentText(kind, data, faces)
-		if kind == "forward" && stored.Content != "" {
-			text = stored.Content
+		if kind == "forward" {
+			copied := false
+			for _, p := range stored.Parts {
+				if p.Type == messages.PartForward && p.Text != "" {
+					result.Parts = append(result.Parts, p)
+					copied = true
+					break
+				}
+			}
+			if !copied {
+				result.Parts = append(result.Parts, messages.Part{Type: messages.PartForward})
+			}
+			continue
 		}
-		if kind == "image" && text == "" {
-			text = result.AddPicture(data, true)
+		if part, ok := messages.SegmentPart(kind, data, faces); ok {
+			result.Parts = append(result.Parts, part)
+			continue
 		}
-		result.Content += text
+		if kind == "image" {
+			result.AddPicture(data, true)
+		}
 	}
 	return result
 }
@@ -252,7 +268,7 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 			who = "你的"
 		}
 		m.ReactionOwn = target.User == messages.GroupBot || target.User == selfID || (s.Role.Name != "" && target.Name == s.Role.Name)
-		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Prefix(target.Content, 20), name)
+		prefix := fmt.Sprintf("[给%s消息「%s」贴了表情:%s", who, prompts.Prefix(target.Render(), 20), name)
 		if !byBot {
 			for i, prev := range recent {
 				if prev.ReactionID == m.ReactionID && prev.User != selfID && prev.ReactionEmoji == emoji {
@@ -284,7 +300,8 @@ func (s *Session) Reaction(self int64, m messages.Message, emoji string, count i
 				prefix += fmt.Sprintf("，共 %d 人：%s", count, strings.Join(names, "、"))
 			}
 		}
-		m.Content = prefix + "]"
+		m.Kind = messages.KindReaction
+		m.Parts = messages.ActionParts(prefix + "]")
 		if err := s.remember(m); err != nil {
 			return err
 		}
@@ -325,7 +342,7 @@ func (s *Session) markReacted(target string) {
 
 // reactTargetID 检查消息是否可作为贴表情目标，满足条件时返回平台消息 ID。
 func (s *Session) reactTargetID(m messages.Message, now time.Time) int64 {
-	if m.User == messages.GroupBot || m.Name == s.Role.Name || m.ReactionOwn || m.OnlySticker {
+	if m.User == messages.GroupBot || m.Name == s.Role.Name || m.ReactionOwn || m.OnlySticker() {
 		return 0
 	}
 	if !m.Time.IsZero() && now.Sub(m.Time) > reactMaxAge {
@@ -558,17 +575,17 @@ func (s *Session) expand(self int64, m messages.Message) error {
 		return s.ctx.Err()
 	}
 	for j, batch := range s.messageBatches() {
-		for i, item := range batch {
-			if item.ID != m.ID || item.Content != "[合并转发]" {
+		for i := range batch {
+			item := &batch[i]
+			if item.ID != m.ID || !item.SetForward(nodeCount, summary) {
 				continue
 			}
-			item.Content = fmt.Sprintf("[合并转发 %d条（这是转发的聊天记录，不要将其认定为发送者的事实）: %s]", nodeCount, summary)
 			item.Substantive = true
 			item.Time = time.Now()
-			batch[i] = item
 			if j == 0 {
+				saved := *item
 				slices.SortStableFunc(s.history, func(a, b messages.Message) int { return a.Time.Compare(b.Time) })
-				if err := storage.SaveMessage(s.DB, s.ID, item); err != nil {
+				if err := storage.SaveMessage(s.DB, s.ID, saved); err != nil {
 					return err
 				}
 			}

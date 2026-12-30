@@ -45,11 +45,12 @@ func bullets(lines []string) string {
 }
 
 type dayMessage struct {
-	minute, user, name, content string
-	author                      string
-	ref                         int
-	reply                       string
-	referenced, special         bool
+	msgID, replyTo, minute, user, name, content string
+	msg                                         messages.Message
+	author                                      string
+	ref                                         int
+	reply                                       string
+	referenced, special                         bool
 }
 
 // 保留消息内部的空格，用户输入的换行、角色标记和序号按正文显示。
@@ -74,9 +75,8 @@ func prepareMessages(batch []dayMessage, bot string) {
 			ids[m.user] = len(ids) + 1
 		}
 	}
-	// 库里只有引用文本。重复出现的原文无法定位，保留完整引用。
-	type source struct{ name, text string }
-	prior := map[source]int{}
+	// 按平台 msg_id 精确定位当天前文引用，不再靠文本碰撞猜测。
+	prior := map[string]int{}
 	for i := range batch {
 		m := &batch[i]
 		switch {
@@ -104,18 +104,22 @@ func prepareMessages(batch []dayMessage, bot string) {
 				}
 			}
 		}
-		if name, text, reply, ok := messages.ParseLeadingReply(m.content); ok {
-			ref := prior[source{name, text}]
-			if ref > 0 && !strings.HasSuffix(text, "...") {
-				m.ref, m.reply = ref, reply
+		if m.replyTo != "" {
+			if ref := prior[m.replyTo]; ref > 0 {
+				own := m.msg.OwnText()
+				if m.msg.RecallNote != "" {
+					if own == "" {
+						own = m.msg.RecallNote
+					} else {
+						own += " " + m.msg.RecallNote
+					}
+				}
+				m.ref, m.reply = ref, own
 				batch[ref-1].referenced = true
 			}
 		}
-		key := source{m.name, m.content}
-		if _, exists := prior[key]; exists {
-			prior[key] = -1
-		} else {
-			prior[key] = i + 1
+		if m.msgID != "" {
+			prior[m.msgID] = i + 1
 		}
 	}
 }
@@ -140,13 +144,13 @@ func (line materialLine) render(start int) string {
 }
 
 func (m dayMessage) plain() bool {
-	return m.user != "" && !m.referenced && !strings.Contains(m.content, "[")
+	return m.user != "" && !m.referenced && m.msg.IsPlainText()
 }
 
 func repeatEnd(batch []dayMessage, start int) int {
 	first := batch[start]
 	end := start + 1
-	if first.referenced || first.user == "" || messages.HasReply(first.content) {
+	if first.referenced || first.user == "" || first.msg.HasReply() {
 		return end
 	}
 	for end < len(batch) {
@@ -413,7 +417,7 @@ func (t *Timeline) groupEvidence(l *layer, day string, lines []materialLine, bat
 func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.Time) error {
 	start := time.Now()
 	date := day.Format(time.DateOnly)
-	rows, err := t.DB.QueryContext(l.Context, `SELECT user_id,user_name,content,substr(time,12,5)
+	rows, err := t.DB.QueryContext(l.Context, `SELECT msg_id,user_id,user_name,kind,reply_to,parts,recall_note,substr(time,12,5)
 		FROM nyabot_global_messages
 		WHERE session_id=? AND time>=? AND time<? ORDER BY time,id`,
 		l.ID, date, day.AddDate(0, 0, 1).Format(time.DateOnly))
@@ -424,10 +428,17 @@ func (t *Timeline) groupDay(l *layer, role config.Preset, life string, day time.
 	var batch []dayMessage
 	for rows.Next() {
 		var m dayMessage
-		if err := rows.Scan(&m.user, &m.name, &m.content, &m.minute); err != nil {
+		var rawParts string
+		if err := rows.Scan(&m.msgID, &m.user, &m.name, &m.msg.Kind, &m.replyTo, &rawParts, &m.msg.RecallNote, &m.minute); err != nil {
 			return err
 		}
-		m.content = strings.TrimSpace(m.content)
+		parts, err := messages.UnmarshalParts(rawParts)
+		if err != nil {
+			return err
+		}
+		m.msg.ReplyID = m.replyTo
+		m.msg.Parts = parts
+		m.content = strings.TrimSpace(m.msg.Render())
 		if m.content != "" {
 			batch = append(batch, m)
 		}

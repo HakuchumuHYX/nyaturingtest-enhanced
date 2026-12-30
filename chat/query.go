@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -61,27 +60,17 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
-	rows, err := s.DB.Query(`SELECT content,substr(time,1,10) FROM nyabot_global_messages WHERE session_id=? AND user_id=?
-		ORDER BY time DESC,id DESC LIMIT 10`, s.ID, user)
+	msgs, err := storage.UserRecent(s.DB, s.ID, user, 10)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var recent []string
-	for rows.Next() {
-		var content, day string
-		if err := rows.Scan(&content, &day); err != nil {
-			return nil, err
-		}
-		recent = append(recent, "["+day+"] "+content)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	for _, m := range msgs {
+		recent = append(recent, "["+m.Time.Format(time.DateOnly)+"] "+m.Render())
 	}
 	if len(recent) == 0 {
 		recent = []string{"(暂无最近发言记录)"}
 	}
-	slices.Reverse(recent)
 	var data bytes.Buffer
 	enc := json.NewEncoder(&data)
 	enc.SetEscapeHTML(false)

@@ -136,20 +136,20 @@ func (p *Plugin) deletePhoto(group, id string) string {
 	p.mu.RLock()
 	s := p.sessions[group]
 	p.mu.RUnlock()
-	var content string
+	var msg messages.Message
 	var found bool
 	if s != nil {
-		content, found = s.RecentContent(id)
+		msg, found = s.RecentMessage(id)
 	}
 	if !found {
-		m, _, err := storage.Original(p.DB, group, id)
+		var err error
+		msg, _, err = storage.Original(p.DB, group, id)
 		if err != nil {
 			p.Store.Warningf("%v", err)
 			return "未能删除图片"
 		}
-		content = m.Content
 	}
-	removed, err := p.Images.DeletePhoto(group, content)
+	removed, err := p.Images.DeletePhoto(group, msg.PhotoDigest())
 	if err != nil {
 		p.Store.Warningf("%v", err)
 		return "未能删除图片"
@@ -259,7 +259,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 	var m messages.Message
 	if e.PostType == "notice" {
 		user := raw.Get("user_id").String()
-		m = messages.Message{User: user, Name: user, Time: time.Now(), Notice: true}
+		m = messages.Message{User: user, Name: user, Kind: messages.KindNotice, Time: time.Now()}
 		if e.UserID == e.SelfID {
 			m.Name = s.Role.Name
 		}
@@ -271,6 +271,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			if e.UserID != e.SelfID {
 				m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
 			}
+			m.Kind = messages.KindReaction
 			m.ReactionID = raw.Get("message_id").String()
 			if err := s.Reaction(e.SelfID, m, raw.Get("likes.0.emoji_id").String(), max(1, raw.Get("likes.0.count").Int())); err != nil {
 				p.Store.Warningf("%v", err)
@@ -291,7 +292,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			if raw.Get("sub_type").Str != "poke" {
 				return
 			}
-			m.Poke = true
+			m.Kind = messages.KindPoke
 			if e.UserID != e.SelfID {
 				m.Name = cmp.Or(s.MemberName(e.SelfID, user, false), user)
 			}
@@ -301,29 +302,30 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 			if !m.ToMe {
 				m.Mentions = map[string]string{target: name}
 			}
-			m.Content = "[戳一戳: " + cmp.Or(raw.Get("action").Str, "戳了戳") + " " + name + raw.Get("suffix").Str + "]"
+			m.Parts = messages.ActionParts("[戳一戳: " + cmp.Or(raw.Get("action").Str, "戳了戳") + " " + name + raw.Get("suffix").Str + "]")
 		case "group_ban", "group_increase", "group_decrease":
 			op, sub := raw.Get("operator_id").String(), raw.Get("sub_type").Str
 			name := func(id string) string { return cmp.Or(s.MemberName(e.SelfID, id, true), id) }
 			if e.NoticeType != "group_ban" {
 				s.InvalidateGroupInfo()
 			}
+			var note string
 			switch e.NoticeType {
 			case "group_increase":
 				if e.UserID == e.SelfID {
 					return
 				}
-				m.Content = "[加入了群聊]"
+				note = "[加入了群聊]"
 				if sub == "invite" && op != "0" && op != user {
 					m.Mentions = map[string]string{op: name(op)}
-					m.Content = "[被 " + m.Mentions[op] + " 邀请进群]"
+					note = "[被 " + m.Mentions[op] + " 邀请进群]"
 				}
 			case "group_decrease":
 				if sub == "kick_me" {
 					p.disableGroup(group, "收到被移出群聊通知")
 					return
 				}
-				m.Content = "[退群了]"
+				note = "[退群了]"
 				if sub == "kick" {
 					m.User = op
 					m.Mentions = map[string]string{user: name(user)}
@@ -331,7 +333,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 					if e.UserID == e.SelfID {
 						target = "你"
 					}
-					m.Content = "[把 " + target + " 移出了群聊]"
+					note = "[把 " + target + " 移出了群聊]"
 				}
 			case "group_ban":
 				m.User = op
@@ -340,9 +342,9 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 					s.SetMute(sub, e.UserID == 0, seconds)
 				}
 				if user == "0" {
-					m.Content = "[关闭了全员禁言]"
+					note = "[关闭了全员禁言]"
 					if sub == "ban" {
-						m.Content = "[开启了全员禁言]"
+						note = "[开启了全员禁言]"
 					}
 					break
 				}
@@ -351,16 +353,17 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 					target = name(user)
 					m.Mentions = map[string]string{user: target}
 				}
-				m.Content = "[解除了 " + target + " 的禁言]"
+				note = "[解除了 " + target + " 的禁言]"
 				if sub == "ban" {
-					m.Content = fmt.Sprintf("[禁言了 %s %s]", target, banDuration(seconds))
+					note = fmt.Sprintf("[禁言了 %s %s]", target, banDuration(seconds))
 				}
 			}
+			m.Parts = messages.ActionParts(note)
 			m.Name = name(m.User)
 		default:
 			return
 		}
-		if !m.Poke || e.UserID == e.SelfID {
+		if m.Kind != messages.KindPoke || e.UserID == e.SelfID {
 			if err := s.RecordAction(m); err != nil {
 				p.Store.Warningf("%v", err)
 			}
@@ -378,7 +381,7 @@ func (p *Plugin) handle(ctx *zero.Ctx) {
 		}
 		m = s.ReadMessage(e.SelfID, raw)
 	}
-	if m.Content != "" {
+	if m.Render() != "" {
 		if err := s.Enqueue(m, e.SelfID); err != nil && !errors.Is(err, context.Canceled) {
 			p.Store.Warningf("%v", err)
 		}

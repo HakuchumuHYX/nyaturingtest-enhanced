@@ -148,10 +148,6 @@ func maskJargonMatches(buf []byte, norm string) bool {
 	}
 }
 
-func cleanSnippetText(text string) string {
-	return strings.Join(strings.Fields(messages.StripMarkers(text, messages.ReplyQuote)), " ")
-}
-
 func isMemberSpeech(m messages.Message, bot string) bool {
 	return m.Name != bot && m.User != messages.GroupBot && !m.Action()
 }
@@ -162,17 +158,17 @@ func isContextSpeech(m messages.Message) bool {
 
 func buildJargonSnippet(batch []messages.Message, idx int) string {
 	cur := batch[idx]
-	curText := cleanSnippetText(cur.Content)
+	curText := cur.SnippetText()
 	if curText == "" {
 		return ""
 	}
 	var before []string
 	for j := idx - 1; j >= max(0, idx-5) && len(before) < 2; j-- {
 		m := batch[j]
-		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || messages.IsVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || m.IsVisualOnlySticker() {
 			continue
 		}
-		if text := cleanSnippetText(m.Content); text != "" {
+		if text := m.SnippetText(); text != "" {
 			before = append(before, m.Name+": "+prompts.Limit(text, 70))
 		}
 	}
@@ -181,10 +177,10 @@ func buildJargonSnippet(batch []messages.Message, idx int) string {
 	var after []string
 	for j := idx + 1; j < min(len(batch), idx+6) && len(after) < 2; j++ {
 		m := batch[j]
-		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || messages.IsVisualOnlySticker(m.Content) {
+		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || m.IsVisualOnlySticker() {
 			continue
 		}
-		if text := cleanSnippetText(m.Content); text != "" {
+		if text := m.SnippetText(); text != "" {
 			after = append(after, m.Name+": "+prompts.Limit(text, 70))
 		}
 	}
@@ -301,14 +297,14 @@ func (index *Index) MatchJargon(previous, unread []messages.Message) ([]string, 
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(messages.StripMarkers(m.Content, messages.ReplyBody))
+		buf.WriteString(m.PlainText(messages.ReplyBody))
 		buf.WriteByte('\n')
 	}
 	for _, m := range unread {
 		if m.Action() {
 			continue
 		}
-		buf.WriteString(messages.StripMarkers(m.Content, messages.ReplyBody))
+		buf.WriteString(m.PlainText(messages.ReplyBody))
 		buf.WriteByte('\n')
 	}
 	lower := strings.ToLower(buf.String())
@@ -425,7 +421,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 				if !isMemberSpeech(m, bot) {
 					continue
 				}
-				lower := strings.ToLower(messages.StripMarkers(m.Content, messages.ReplyDrop))
+				lower := strings.ToLower(m.PlainText(messages.ReplyDrop))
 				if containsJargonTerm(lower, norm) {
 					found = true
 					if matchedAt.IsZero() || m.Time.Before(matchedAt) {
@@ -469,7 +465,7 @@ func recordJargonsTx(ctx context.Context, tx *sql.Tx, group, bot string, names m
 		if !isMemberSpeech(m, bot) {
 			continue
 		}
-		lower := strings.ToLower(messages.StripMarkers(m.Content, messages.ReplyDrop))
+		lower := strings.ToLower(m.PlainText(messages.ReplyDrop))
 		if strings.TrimSpace(lower) == "" {
 			continue
 		}
