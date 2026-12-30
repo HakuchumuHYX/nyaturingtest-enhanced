@@ -30,9 +30,9 @@ type choice struct {
 func (l *Library) Block(digest string) (bool, error) {
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
-	_, err := l.DB.Exec(`INSERT INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,embedding_model,blocked,created_at,seen_count)
-		VALUES(?,'','','','[]','','',1,?,0) ON CONFLICT(digest) DO UPDATE SET
-		blocked=1,ext='',reaction='',subject='',tags='[]',source='',embedding=NULL,embedding_model=''`, digest, storage.Stamp(time.Now()))
+	_, err := l.DB.Exec(`INSERT INTO nyabot_stickers(digest,ext,reaction,subject,tags,source_kind,source_id,embedding_model,blocked,created_at,seen_count)
+		VALUES(?,'','','','[]','','','',1,?,0) ON CONFLICT(digest) DO UPDATE SET
+		blocked=1,ext='',reaction='',subject='',tags='[]',source_kind='',source_id='',embedding=NULL,embedding_model=''`, digest, storage.Stamp(time.Now()))
 	if err != nil {
 		return false, err
 	}
@@ -329,7 +329,7 @@ func (l *Library) Prune(sticker bool) error {
 	l.mediaMu.Lock()
 	defer l.mediaMu.Unlock()
 	if sticker {
-		query = `DELETE FROM nyabot_stickers WHERE blocked=0 AND source LIKE 'group:%' AND
+		query = `DELETE FROM nyabot_stickers WHERE blocked=0 AND source_kind='group' AND
 			((seen_count<=1 AND last_sent_at IS NULL AND created_at<=?) OR max(coalesce(last_seen_at,''),coalesce(last_sent_at,''))<=?)
 			RETURNING digest,ext`
 		args = []any{storage.Stamp(now.AddDate(0, 0, -3)), storage.Stamp(now.AddDate(0, 0, -7))}

@@ -151,9 +151,7 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 	if !ok && state.Preset != "" {
 		rt.Store.Warningf("群 %s 预设 %s 不存在，暂停发言", id, state.Preset)
 	}
-	if state.Life == "" {
-		state.Life = role.Seed
-	}
+	state.LifeSeed = role.Seed
 	ctx, cancel := context.WithCancel(parent)
 	s := &Session{
 		index:   memory.Index{Store: rt.Store, DB: rt.DB, HTTP: rt.HTTP, Searcher: rt.Searcher, Config: rt.Settings, Group: id},
@@ -181,7 +179,7 @@ func (rt *Runtime) startWorker(parent context.Context, id string, state storage.
 				return
 			case <-ticker.C:
 				if s.Role.Name != "" {
-					if err := s.index.Digest(s.ctx, s.Background, s.Role.Name, s.Snapshot().Notes); err != nil {
+					if err := s.index.Digest(s.ctx, s.Background, s.Role.Name, s.Snapshot().Notes.Render()); err != nil {
 						s.Store.Warningf("分段整理失败: %v", err)
 					}
 				}
@@ -221,9 +219,7 @@ func (s *Session) Refresh() error {
 	s.state.Layer = state.Layer
 	s.state.Notes = state.Notes
 	s.state.Life = state.Life
-	if s.state.Life == "" {
-		s.state.Life = s.Role.Seed
-	}
+	s.state.LifeSeed = s.Role.Seed
 	return nil
 }
 

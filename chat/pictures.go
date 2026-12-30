@@ -63,7 +63,7 @@ func (s *Session) describePicture(m messages.Message, slot int, pic messages.Pic
 	image, reason, err := s.Images.ReadPicture(s.ctx, pic.URL, pic.Unique)
 	if err != nil {
 		s.Store.Warningf("处理群图片失败: %v", err)
-		s.fillPicture(m, pic, reason, "")
+		s.fillPicture(m, pic, "", reason, "")
 		return
 	}
 	if pic.Sticker && !pic.Quoted {
@@ -72,7 +72,7 @@ func (s *Session) describePicture(m messages.Message, slot int, pic messages.Pic
 		}
 	}
 	if s.Role.Name == "" {
-		s.fillPicture(m, pic, "", image.Digest)
+		s.fillPicture(m, pic, "", "", image.Digest)
 		return
 	}
 	image.Input.Label = label
@@ -82,10 +82,10 @@ func (s *Session) describePicture(m messages.Message, slot int, pic messages.Pic
 	caption, keep, err := s.Images.Describe(s.ctx, s.ID, image, pic.Sticker)
 	if err != nil {
 		s.Store.Warningf("图片描述失败: %v", err)
-		s.fillPicture(m, pic, "", image.Digest)
+		s.fillPicture(m, pic, "", "", image.Digest)
 		return
 	}
-	s.fillPicture(m, pic, caption, image.Digest)
+	s.fillPicture(m, pic, caption, "", image.Digest)
 	if keep != nil && s.ctx.Err() == nil {
 		s.spawn(func() {
 			if err := s.Images.Collect(s.ctx, s.ID, image, *keep, pic.Quoted); err != nil {
@@ -126,7 +126,7 @@ func (s *Session) attachPicture(m messages.Message, slot int, input clients.Imag
 	return false
 }
 
-func (s *Session) fillPicture(m messages.Message, pic messages.Picture, text, digest string) {
+func (s *Session) fillPicture(m messages.Message, pic messages.Picture, text, errText, digest string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
@@ -135,7 +135,7 @@ func (s *Session) fillPicture(m messages.Message, pic messages.Picture, text, di
 	for j, batch := range s.messageBatches() {
 		for i := range batch {
 			item := &batch[i]
-			if item.CaptionDone != m.CaptionDone || !item.SetPicture(pic, text, digest) {
+			if item.CaptionDone != m.CaptionDone || !item.SetPicture(pic, text, errText, digest) {
 				continue
 			}
 			if j == 0 {

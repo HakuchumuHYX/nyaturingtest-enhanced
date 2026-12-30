@@ -65,6 +65,7 @@ const (
 type Part struct {
 	Type   string `json:"type"`
 	Text   string `json:"text,omitempty"`
+	Error  string `json:"error,omitempty"`
 	ID     string `json:"id,omitempty"`
 	Name   string `json:"name,omitempty"`
 	Digest string `json:"digest,omitempty"`
@@ -160,8 +161,8 @@ func (m *Message) AddPicture(data gjson.Result, quoted bool) {
 	m.Pictures = append(m.Pictures, pic)
 }
 
-// SetPicture 按段下标回填图片/表情包描述与摘要；定位失败时返回 false。
-func (m *Message) SetPicture(pic Picture, text, digest string) bool {
+// SetPicture 按段下标回填图片/表情包描述、失败原因与摘要；定位失败时返回 false。
+func (m *Message) SetPicture(pic Picture, text, errText, digest string) bool {
 	var target *Part
 	if pic.Quoted {
 		if pic.PartIndex < 0 || pic.PartIndex >= len(m.Parts) {
@@ -178,7 +179,13 @@ func (m *Message) SetPicture(pic Picture, text, digest string) bool {
 		}
 		target = &m.Parts[pic.PartIndex]
 	}
-	target.Text = text
+	if errText != "" {
+		target.Text = ""
+		target.Error = errText
+	} else {
+		target.Text = text
+		target.Error = ""
+	}
 	if digest != "" {
 		target.Digest = digest
 	}
@@ -274,11 +281,6 @@ func (m Message) OnlySticker() bool {
 		}
 	}
 	return hasSticker
-}
-
-// IsVisualOnlySticker 判断消息是否为单张纯视觉、无配字的表情包。
-func (m Message) IsVisualOnlySticker() bool {
-	return len(m.Parts) == 1 && m.Parts[0].Type == PartSticker && !strings.Contains(m.Parts[0].Text, "配字")
 }
 
 // IsPlainText 判断消息是否为无媒体、无引用、未撤回的纯文本/@发言，供每日语料复读折叠判定。
@@ -413,10 +415,6 @@ func limitText(s string, limit int) string {
 	return s
 }
 
-func isBracketPlaceholder(s string) bool {
-	return strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]")
-}
-
 func renderPart(p Part) string {
 	switch p.Type {
 	case PartText, PartAction:
@@ -433,19 +431,19 @@ func renderPart(p Part) string {
 		}
 		return fmt.Sprintf(` [回复 %s: "%s"] `, p.Name, quoted)
 	case PartImage:
+		if p.Error != "" {
+			return "[" + p.Error + "]"
+		}
 		if p.Text == "" {
 			return "[图片]"
 		}
-		if isBracketPlaceholder(p.Text) {
-			return p.Text
-		}
 		return "[图片: " + p.Text + "]"
 	case PartSticker:
+		if p.Error != "" {
+			return "[" + p.Error + "]"
+		}
 		if p.Text == "" {
 			return "[表情包]"
-		}
-		if isBracketPlaceholder(p.Text) {
-			return p.Text
 		}
 		return "[表情包: " + p.Text + "]"
 	case PartFace:
@@ -499,7 +497,7 @@ func plainTextParts(parts []Part, mode ReplyMode) string {
 			out.WriteString(cmp.Or(p.Name, p.ID))
 			out.WriteByte(' ')
 		case PartImage, PartSticker, PartCard, PartForward:
-			if p.Text != "" && !isBracketPlaceholder(p.Text) {
+			if p.Error == "" && p.Text != "" {
 				out.WriteByte(' ')
 				out.WriteString(p.Text)
 				out.WriteByte(' ')

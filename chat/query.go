@@ -100,7 +100,7 @@ func (s *Session) Impression(user, name string) (*cards.Impression, error) {
 	}
 	affinity := int(math.RoundToEven(level))
 	args := map[string]string{
-		"bot_name": s.Role.Name, "self_life": state.Life, "self_in_group": cmp.Or(state.Layer, "(无)"),
+		"bot_name": s.Role.Name, "self_life": state.LifeText(), "self_in_group": cmp.Or(state.Layer.Render(), "(无)"),
 		"name": name, "target_name": name, "today": time.Now().Format(time.DateOnly),
 		"affinity": strconv.Itoa(affinity), "relation": prompts.RelationForModel[relation(affinity)],
 		"interactions": strconv.Itoa(interactions), "summary": cmp.Or(summary, "(无)"),

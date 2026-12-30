@@ -225,16 +225,23 @@ func (index *Index) condense(ctx context.Context, model *clients.Client, rows []
 
 func (index *Index) summarize(ctx context.Context, model *clients.Client, bot, user string, m *material) (bool, error) {
 	var old, after string
-	key := "group_notes"
 	var err error
 	if user == "" {
-		err = index.DB.QueryRowContext(ctx, `SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, index.Group).Scan(&old, &after)
+		var rawNotes string
+		err = index.DB.QueryRowContext(ctx, `SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, index.Group).Scan(&rawNotes, &after)
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
+		parsed, parseErr := storage.ParseGroupNotes(rawNotes)
+		if parseErr != nil {
+			return false, parseErr
+		}
+		old = parsed.Render()
 	} else {
-		key = "summary"
 		err = index.DB.QueryRowContext(ctx, `SELECT summary,coalesce(summarized_until,'') FROM nyabot_user_profiles WHERE session_id=? AND user_id=?`, index.Group, user).Scan(&old, &after)
-	}
-	if err != nil && err != sql.ErrNoRows {
-		return false, err
+		if err != nil && err != sql.ErrNoRows {
+			return false, err
+		}
 	}
 	fresh := m.rows
 	for len(fresh) > 0 && fresh[0].stamp <= after {
@@ -268,10 +275,22 @@ func (index *Index) summarize(ctx context.Context, model *clients.Client, bot, u
 	if err != nil {
 		return false, err
 	}
-	if result.Get(key).Type != gjson.String {
-		return false, fmt.Errorf("整理输出缺少 %s", key)
+	var text string
+	if user == "" {
+		notes, err := storage.ParseGroupNotesResult(result.Get("group_notes"))
+		if err != nil {
+			return false, fmt.Errorf("群志整理输出无效: %w", err)
+		}
+		text, err = notes.Marshal()
+		if err != nil {
+			return false, err
+		}
+	} else {
+		if result.Get("summary").Type != gjson.String {
+			return false, fmt.Errorf("整理输出缺少 summary")
+		}
+		text = strings.TrimSpace(result.Get("summary").Str)
 	}
-	text := strings.TrimSpace(result.Get(key).Str)
 	until := fresh[len(fresh)-1].stamp
 	if user != "" && !result.Get("impressions").IsArray() {
 		return false, fmt.Errorf("整理输出缺少 impressions")

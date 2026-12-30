@@ -166,6 +166,16 @@ func (s Status) ChatDiary(since string) []string {
 	return lines
 }
 
+// DiaryEntries 返回结构化日记条目，供人设卡片直接渲染。
+func (s Status) DiaryEntries() []storage.DatedEntry {
+	rows := s.Diary.Array()
+	entries := make([]storage.DatedEntry, 0, len(rows))
+	for _, row := range rows {
+		entries = append(entries, storage.DatedEntry{Day: row.Get("day").Str, Text: row.Get("text").Str})
+	}
+	return entries
+}
+
 // Lines 返回格式化后的今日时间线段落和全部日记行。
 func (s Status) Lines() (today, diary []string) {
 	today, diary = []string{}, []string{}
@@ -401,9 +411,13 @@ func (t *Timeline) Decide(ctx context.Context, preset string, role config.Preset
 	} else if status.Until.After(time.Now()) {
 		return nil
 	}
-	var life string
-	err = t.DB.QueryRowContext(ctx, `SELECT text FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&life)
+	var rawLife string
+	err = t.DB.QueryRowContext(ctx, `SELECT text FROM nyabot_persona_life WHERE preset=?`, preset).Scan(&rawLife)
 	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	lifeDoc, err := storage.ParsePersonaLife(rawLife)
+	if err != nil {
 		return err
 	}
 	_, diary := status.Lines()
@@ -413,7 +427,7 @@ func (t *Timeline) Decide(ctx context.Context, preset string, role config.Preset
 	}
 	args := map[string]string{
 		"name": role.Name, "profile": bullets(role.Profile), "bottom_lines": bullets(role.BottomLines),
-		"life": cmp.Or(life, role.Seed), "time_info": prompts.TimeInfo(time.Now()),
+		"life": cmp.Or(lifeDoc.Render(), role.Seed), "time_info": prompts.TimeInfo(time.Now()),
 		"diary": cmp.Or(strings.Join(diary[max(0, len(diary)-3):], "\n"), "(无)"), "plan": cmp.Or(status.Plan, "(无)"),
 		"timeline": status.timelineLines(), "nights": status.nightLines(), "chat_activity": activity,
 		"feed": cmp.Or(strings.Join(status.RecentFeed(), "\n"), "(无)"), "calls": strings.Join(calls, "\n"), "weather": "(不知道)",

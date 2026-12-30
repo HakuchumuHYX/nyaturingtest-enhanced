@@ -165,7 +165,7 @@ func buildJargonSnippet(batch []messages.Message, idx int) string {
 	var before []string
 	for j := idx - 1; j >= max(0, idx-5) && len(before) < 2; j-- {
 		m := batch[j]
-		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || m.IsVisualOnlySticker() {
+		if !isContextSpeech(m) || cur.Time.Sub(m.Time) > 15*time.Minute || m.OnlySticker() {
 			continue
 		}
 		if text := m.SnippetText(); text != "" {
@@ -177,7 +177,7 @@ func buildJargonSnippet(batch []messages.Message, idx int) string {
 	var after []string
 	for j := idx + 1; j < min(len(batch), idx+6) && len(after) < 2; j++ {
 		m := batch[j]
-		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || m.IsVisualOnlySticker() {
+		if !isContextSpeech(m) || m.Time.Sub(cur.Time) > 15*time.Minute || m.OnlySticker() {
 			continue
 		}
 		if text := m.SnippetText(); text != "" {

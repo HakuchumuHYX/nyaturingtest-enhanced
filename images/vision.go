@@ -102,7 +102,7 @@ func (l *Library) Fetch(ctx context.Context, url string) ([]byte, error) {
 func (l *Library) download(ctx context.Context, url string) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return nil, "[无效图片]", err
+		return nil, "无效图片", err
 	}
 	res, err := l.HTTP.Do(req)
 	if err != nil {
@@ -112,29 +112,29 @@ func (l *Library) download(ctx context.Context, url string) ([]byte, string, err
 	if res.StatusCode/100 != 2 {
 		reason := ""
 		if res.StatusCode/100 == 4 {
-			reason = "[图片下载失败]"
+			reason = "图片下载失败"
 		}
 		return nil, reason, fmt.Errorf("取图 HTTP %d", res.StatusCode)
 	}
 	if res.ContentLength > maxBytes {
-		return nil, "[图片过大]", errors.New("图片超过 16 MiB")
+		return nil, "图片过大", errors.New("图片超过 16 MiB")
 	}
 	data, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
 	if err != nil {
 		return nil, "", err
 	}
 	if len(data) > maxBytes {
-		return nil, "[图片过大]", errors.New("图片超过 16 MiB")
+		return nil, "图片过大", errors.New("图片超过 16 MiB")
 	}
 	if len(data) == 0 {
-		return nil, "[图片下载失败]", errors.New("图片响应为空")
+		return nil, "图片下载失败", errors.New("图片响应为空")
 	}
 	return data, "", nil
 }
 
 func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, error) {
 	if url == "" {
-		return nil, "[无效图片]", errors.New("图片地址为空")
+		return nil, "无效图片", errors.New("图片地址为空")
 	}
 	key := rawKey(url, unique)
 	path := filepath.Join(config.CacheDir, "raw", key)
@@ -163,12 +163,12 @@ func (l *Library) raw(ctx context.Context, url, unique string) ([]byte, string, 
 			return nil, reason, err
 		}
 		if attempt == 2 || ctx.Err() != nil {
-			return nil, "[图片下载失败]", err
+			return nil, "图片下载失败", err
 		}
 		log.Warn().Err(err).Msg("图片下载失败，稍后重试")
 		select {
 		case <-ctx.Done():
-			return nil, "[图片下载失败]", ctx.Err()
+			return nil, "图片下载失败", ctx.Err()
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
@@ -181,12 +181,12 @@ type Picture struct {
 	Ext, Digest string
 }
 
-// ReadPicture 在下载并发限制下获取并预处理群消息图片；失败时返回可展示的占位原因。
+// ReadPicture 在下载并发限制下获取并预处理群消息图片；失败时返回不含方括号的失败原因。
 func (l *Library) ReadPicture(ctx context.Context, url, unique string) (Picture, string, error) {
 	select {
 	case downloads <- struct{}{}:
 	case <-ctx.Done():
-		return Picture{}, "[图片处理出错]", ctx.Err()
+		return Picture{}, "图片处理出错", ctx.Err()
 	}
 	defer func() { <-downloads }()
 	data, reason, err := l.raw(ctx, url, unique)
@@ -481,7 +481,13 @@ func stickerCaption(reaction, subject string) string {
 	return reaction
 }
 
-// NoteSeen 增加表情包出现次数并更新最近出现时间；重压缩图片按描述匹配回原图。
+type captionCache struct {
+	Caption  string `json:"caption"`
+	Reaction string `json:"reaction,omitempty"`
+	Subject  string `json:"subject,omitempty"`
+}
+
+// NoteSeen 增加表情包出现次数并更新最近出现时间；重压缩图片按结构化描述匹配回原图。
 func (l *Library) NoteSeen(digest string) error {
 	now := storage.Stamp(time.Now())
 	res, err := l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=? WHERE digest=? AND blocked=0`, now, digest)
@@ -491,44 +497,58 @@ func (l *Library) NoteSeen(digest string) error {
 	if count, err := res.RowsAffected(); err != nil || count > 0 {
 		return err
 	}
-	// 重压缩的图片只有描述缓存，计数归到库里的原图。
-	cached := cachedCaption(digest)
-	if cached == "" {
+	// 重压缩的图片只有描述缓存，按结构化 reaction/subject 归到库里的原图。
+	cached, ok := readCaptionCache(digest)
+	if !ok || cached.Reaction == "" {
 		return nil
 	}
 	_, err = l.DB.Exec(`UPDATE nyabot_stickers SET seen_count=seen_count+1,last_seen_at=?
-		WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0
-			AND CASE WHEN subject<>'' THEN reaction||'；'||subject ELSE reaction END=? LIMIT 1)
-		AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, cached, digest)
+		WHERE digest=(SELECT digest FROM nyabot_stickers WHERE blocked=0 AND reaction=? AND subject=? LIMIT 1)
+		AND NOT EXISTS(SELECT 1 FROM nyabot_stickers WHERE digest=?)`, now, cached.Reaction, cached.Subject, digest)
 	return err
 }
 
 func captionPath(digest string) string {
-	return filepath.Join(config.CacheDir, "caption", digest+".txt")
+	return filepath.Join(config.CacheDir, "caption", digest+".json")
 }
 
-func cachedCaption(digest string) string {
+func readCaptionCache(digest string) (captionCache, bool) {
 	path := captionPath(digest)
-	if cached, err := os.ReadFile(path); err == nil {
-		now := time.Now()
-		if err := os.Chtimes(path, now, now); err != nil {
-			log.Warn().Err(err).Msg("更新图片缓存时间失败")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Warn().Err(err).Msg("读取图片缓存失败")
 		}
-		if len(cached) > 0 {
-			return string(cached)
-		}
-	} else if !os.IsNotExist(err) {
-		log.Warn().Err(err).Msg("读取图片缓存失败")
+		return captionCache{}, false
 	}
-	return ""
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		log.Warn().Err(err).Msg("更新图片缓存时间失败")
+	}
+	var entry captionCache
+	if err := json.Unmarshal(data, &entry); err != nil {
+		log.Warn().Err(err).Msg("解析图片缓存失败")
+		return captionCache{}, false
+	}
+	return entry, entry.Caption != ""
+}
+
+func writeCaptionCache(path string, entry captionCache) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(entry); err != nil {
+		return err
+	}
+	return writeAtomic(path, bytes.TrimSuffix(buf.Bytes(), []byte("\n")))
 }
 
 // Describe 生成或读取按摘要缓存的图片描述；表情包先拼动图九宫格，可收录时返回 StickerInfo。
 func (l *Library) Describe(ctx context.Context, group string, pic Picture, sticker bool) (string, *StickerInfo, error) {
 	data, input, ext := pic.Data, pic.Input, pic.Ext
 	path := captionPath(pic.Digest)
-	if caption := cachedCaption(pic.Digest); caption != "" {
-		return caption, nil, nil
+	if cached, ok := readCaptionCache(pic.Digest); ok {
+		return cached.Caption, nil, nil
 	}
 	select {
 	case captions <- struct{}{}:
@@ -550,9 +570,9 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 		return "", nil, err
 	}
 	var keep *StickerInfo
-	caption := cleanCaption(result.Get("caption").Str)
+	entry := captionCache{Caption: cleanCaption(result.Get("caption").Str)}
 	if sticker {
-		caption = cleanCaption(result.Get("reaction").Str)
+		reaction := cleanCaption(result.Get("reaction").Str)
 		subject := cleanCaption(result.Get("subject").Str)
 		var tags []string
 		for _, tag := range result.Get("tags").Array() {
@@ -563,20 +583,26 @@ func (l *Library) Describe(ctx context.Context, group string, pic Picture, stick
 				break
 			}
 		}
-		if caption != "" && result.Get("keep").Type == gjson.True && len(tags) > 0 {
-			keep = &StickerInfo{caption, subject, tags}
+		if reaction != "" && result.Get("keep").Type == gjson.True && len(tags) > 0 {
+			keep = &StickerInfo{reaction, subject, tags}
 		}
-		if caption != "" {
-			caption = stickerCaption(caption, subject)
+		if reaction != "" {
+			entry = captionCache{
+				Caption:  stickerCaption(reaction, subject),
+				Reaction: reaction,
+				Subject:  subject,
+			}
+		} else {
+			entry = captionCache{}
 		}
 	}
-	if caption == "" {
+	if entry.Caption == "" {
 		return "", nil, errors.New("图片描述为空")
 	}
-	if err := writeAtomic(path, []byte(caption)); err != nil {
+	if err := writeCaptionCache(path, entry); err != nil {
 		log.Warn().Err(err).Msg("写入图片描述缓存失败")
 	}
-	return caption, keep, nil
+	return entry.Caption, keep, nil
 }
 
 // Collect 把通过筛选的表情包存入图库并计算向量；同描述条目会合并计数，已拉黑或已存在则跳过。
@@ -618,9 +644,9 @@ func (l *Library) Collect(ctx context.Context, group string, pic Picture, info S
 		if quoted {
 			seen = 0
 		}
-		res, err := tx.Exec(`INSERT OR IGNORE INTO nyabot_stickers(digest,ext,reaction,subject,tags,source,
-			embedding,embedding_model,blocked,created_at,seen_count,last_seen_at) VALUES(?,?,?,?,?,?,?,?,0,?,?,?)`,
-			digest, ext, caption, subject, string(encoded), "group:"+group, vector, model, now, seen, now)
+		res, err := tx.Exec(`INSERT OR IGNORE INTO nyabot_stickers(digest,ext,reaction,subject,tags,source_kind,source_id,
+			embedding,embedding_model,blocked,created_at,seen_count,last_seen_at) VALUES(?,?,?,?,?,?,?,?,?,0,?,?,?)`,
+			digest, ext, caption, subject, string(encoded), "group", group, vector, model, now, seen, now)
 		if err != nil {
 			return err
 		}

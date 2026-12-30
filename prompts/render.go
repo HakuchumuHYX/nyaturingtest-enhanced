@@ -13,18 +13,24 @@ import (
 	"github.com/6tail/lunar-go/HolidayUtil"
 )
 
-// RestDay 判断日期是否为休息日（含法定节假日和调休），并返回中文说明。
-func RestDay(t time.Time) (bool, string) {
+func classifyDay(t time.Time) (rest bool, desc, label string) {
 	if h := HolidayUtil.GetHoliday(t.Format(time.DateOnly)); h != nil {
+		name := h.GetName()
 		if h.IsWork() {
-			return false, h.GetName() + "调休上班"
+			return false, name + "调休上班", name + "调休上班"
 		}
-		return true, "节假日(" + h.GetName() + ")"
+		return true, "节假日(" + name + ")", name
 	}
 	if t.Weekday() == time.Sunday || t.Weekday() == time.Saturday {
-		return true, "周末休息"
+		return true, "周末休息", "休息日"
 	}
-	return false, "工作日"
+	return false, "工作日", ""
+}
+
+// RestDay 判断日期是否为休息日（含法定节假日和调休），并返回中文说明。
+func RestDay(t time.Time) (bool, string) {
+	rest, desc, _ := classifyDay(t)
+	return rest, desc
 }
 
 var slot = regexp.MustCompile(`\{\{\.([a-z_.]+)\}\}`)
@@ -127,17 +133,13 @@ func NextDays(day time.Time) string {
 	var days, seen []string
 	for i := 1; i <= 6; i++ {
 		d := day.AddDate(0, 0, i)
-		rest, description := RestDay(d)
+		rest, _, name := classifyDay(d)
 		label := ""
-		switch {
-		case description == "周末休息":
-			label = "（休息日）"
-		case rest:
-			name := strings.TrimSuffix(strings.TrimPrefix(description, "节假日("), ")")
+		if name != "" {
 			label = "（" + name + "）"
-			seen = append(seen, name)
-		case description != "工作日":
-			label = "（" + description + "）"
+			if rest && name != "休息日" {
+				seen = append(seen, name)
+			}
 		}
 		days = append(days, fmt.Sprintf("%s 周%c%s", d.Format("01-02"), []rune("日一二三四五六")[d.Weekday()], label))
 	}

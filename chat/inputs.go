@@ -275,8 +275,8 @@ func (s *Session) buildInputs(state storage.State, previous, unread []messages.M
 	}
 	return map[string]any{
 		"bot_name": s.Role.Name, "appearance": s.Role.Appearance, "profile": s.Role.Profile,
-		"bottom_lines": s.Role.BottomLines, "self_life": state.Life, "self_in_group": state.Layer,
-		"presets": knowledge, "group_notes": state.Notes, "group_info": s.refreshGroupInfo(),
+		"bottom_lines": s.Role.BottomLines, "self_life": state.LifeText(), "self_in_group": state.Layer.Render(),
+		"presets": knowledge, "group_notes": state.Notes.Render(), "group_info": s.refreshGroupInfo(),
 		"related_profiles": profiles, "search_result": []string{}, "jargon": jargons,
 		"summary": prompts.Limit(state.Summary, 1200), "missed": []string{}, "recent_msgs": recent,
 		"new_msgs": newMsgs, "new_msg_speakers": speakers, "time_info": prompts.TimeInfo(now),

@@ -470,14 +470,20 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 	}
 	name := cmp.Or(info.Get("group_name").Str, "群 "+group)
 	if cmd == "group_notes" {
-		var notes, date string
-		err := p.DB.QueryRow(`SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, group).Scan(&notes, &date)
+		var rawNotes, date string
+		err := p.DB.QueryRow(`SELECT group_notes,coalesce(notes_summarized_until,'') FROM nyabot_sessions WHERE id=?`, group).Scan(&rawNotes, &date)
 		if err != nil {
 			p.Store.Warningf("%v", err)
 			ctx.Send("读取群志失败")
 			return
 		}
-		if notes == "" {
+		notes, err := storage.ParseGroupNotes(rawNotes)
+		if err != nil {
+			p.Store.Warningf("解析群志失败: %v", err)
+			ctx.Send("读取群志失败")
+			return
+		}
+		if notes.Empty() {
 			ctx.Send("本群还没有群志（每天 03:30 整理）")
 			return
 		}
@@ -486,7 +492,7 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 			p.Store.Warningf("群志整理时间无效: %v", err)
 		}
 		fields, err := cards.Notes(name, notes, updated)
-		fallback := "群志：\n" + notes
+		fallback := "群志：\n" + notes.Render()
 		if err != nil {
 			p.Store.Warningf("群志渲染失败: %v", err)
 			ctx.Send(message.Message{message.Text(fallback)})
@@ -542,8 +548,8 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		return
 	}
 	rows, err := p.DB.Query(`SELECT cast(date AS text),scope,changes FROM nyabot_persona_history
-		WHERE ((scope='life' AND key=?) OR (scope='group' AND key=?)) AND changes NOT IN ('','无')
-		ORDER BY date DESC,id DESC`, state.Preset, group+":"+state.Preset)
+		WHERE ((scope='life' AND preset=?) OR (scope='group' AND session_id=? AND preset=?)) AND changes NOT IN ('','无')
+		ORDER BY date DESC,id DESC`, state.Preset, group, state.Preset)
 	if err != nil {
 		p.Store.Warningf("%v", err)
 		ctx.Send("读取人设改动失败")
@@ -570,8 +576,7 @@ func (p *Plugin) showGroup(ctx *zero.Ctx, group, cmd string) {
 		ctx.Send("读取人设改动失败")
 		return
 	}
-	_, diary := status.Lines()
-	fields, fallback, err := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.Layer, name, history, diary, time.Now())
+	fields, fallback, err := cards.Persona(s.Role.Name, s.Role.AsOf, state.Life, state.LifeSeed, state.Layer, name, history, status.DiaryEntries(), time.Now())
 	fallback = fmt.Sprintf("人设：%s（%s）\n\n%s", state.Preset, s.Role.Name, fallback)
 	if err != nil {
 		p.Store.Warningf("人设卡渲染失败: %v", err)

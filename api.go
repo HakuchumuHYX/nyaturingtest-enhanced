@@ -250,7 +250,7 @@ func (p *Plugin) apiDigest(r *http.Request) (any, error) {
 		Diary:    []digestEntry{},
 		Journals: []digestJournal{},
 	}
-	if err := p.queryDigestRows(`SELECT key,changes FROM nyabot_persona_history WHERE scope='life' AND date=? ORDER BY id`, day, func(rows *sql.Rows) error {
+	if err := p.queryDigestRows(`SELECT preset,changes FROM nyabot_persona_history WHERE scope='life' AND date=? ORDER BY id`, day, func(rows *sql.Rows) error {
 		var row digestLife
 		if err := rows.Scan(&row.Preset, &row.Changes); err != nil {
 			return err
@@ -260,7 +260,7 @@ func (p *Plugin) apiDigest(r *http.Request) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := p.queryDigestRows(`SELECT substr(key,1,instr(key,':')-1),changes FROM nyabot_persona_history WHERE scope='group' AND date=? ORDER BY id`, day, func(rows *sql.Rows) error {
+	if err := p.queryDigestRows(`SELECT session_id,changes FROM nyabot_persona_history WHERE scope='group' AND date=? ORDER BY id`, day, func(rows *sql.Rows) error {
 		var row digestGroup
 		if err := rows.Scan(&row.SessionID, &row.Changes); err != nil {
 			return err
@@ -280,7 +280,7 @@ func (p *Plugin) apiDigest(r *http.Request) (any, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := p.queryDigestRows(`SELECT session_id,substr(value,7) FROM nyabot_persona_group,json_each(journal) WHERE substr(value,1,6)=substr(?,6)||' '`, day, func(rows *sql.Rows) error {
+	if err := p.queryDigestRows(`SELECT session_id,json_extract(value,'$.text') FROM nyabot_persona_group,json_each(journal) WHERE json_extract(value,'$.day')=?`, day, func(rows *sql.Rows) error {
 		var row digestJournal
 		if err := rows.Scan(&row.SessionID, &row.Text); err != nil {
 			return err
@@ -556,10 +556,15 @@ func (p *Plugin) personaActivity(name, preset string) (activityPersona, error) {
 		return activityPersona{}, err
 	}
 	life := personaLife{Text: "", LastDigest: nil, PendingFacts: json.RawMessage("[]")}
-	var pendingFacts string
+	var rawLife, pendingFacts string
 	err = p.DB.QueryRow(`SELECT text,cast(last_digest AS text),pending_facts FROM nyabot_persona_life WHERE preset=?`, preset).
-		Scan(&life.Text, &life.LastDigest, &pendingFacts)
+		Scan(&rawLife, &life.LastDigest, &pendingFacts)
 	if err == nil {
+		parsedLife, parseErr := storage.ParsePersonaLife(rawLife)
+		if parseErr != nil {
+			return activityPersona{}, parseErr
+		}
+		life.Text = parsedLife.Render()
 		life.PendingFacts = json.RawMessage(pendingFacts)
 	} else if err != sql.ErrNoRows {
 		return activityPersona{}, err
@@ -746,9 +751,9 @@ func (p *Plugin) detail(s *chat.Session) (groupDetail, error) {
 		Threads:         threads,
 		Jargons:         jargons,
 		Affinity:        affinity,
-		PersonaGroup:    state.Layer,
+		PersonaGroup:    state.Layer.Render(),
 		Journal:         json.RawMessage(journal),
-		Notes:           state.Notes,
+		Notes:           state.Notes.Render(),
 		DigestedUntil:   until,
 		NotesUntilMs:    isoMillis(notes),
 		EpisodesUntilMs: isoMillis(episodes),

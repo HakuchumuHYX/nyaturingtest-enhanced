@@ -13,10 +13,21 @@ import (
 
 // State 是一个群会话持久化的状态快照。
 type State struct {
-	Preset, Summary, Notes        string
-	Life, Layer                   string
+	Preset, Summary               string
+	Notes                         GroupNotes
+	Life                          PersonaLife
+	LifeSeed                      string
+	Layer                         PersonaGroup
 	Read, Climbed, Spoke, Updated time.Time
 	Mood                          [3]float64
+}
+
+// LifeText 返回给模型和控制台展示的人生线文本；尚未初始化人生线时回退到预设出发点。
+func (s State) LifeText() string {
+	if text := s.Life.Render(); text != "" {
+		return text
+	}
+	return s.LifeSeed
 }
 
 // ParseTime 解析数据库时间字符串，空值返回零时间。
@@ -32,9 +43,10 @@ type sessionReader interface {
 	Query(string, ...any) (*sql.Rows, error)
 }
 
-// Load 读取群会话状态，并关联当前预设的人生线和群层文本。
+// Load 读取群会话状态，并关联当前预设的人生线和群层结构化文档。
 func Load(db sessionReader, group string) (State, error) {
 	var s State
+	var rawNotes, rawLife, rawLayer string
 	var read, climbed, spoke, updated string
 	err := db.QueryRow(`
 		SELECT s.preset, s.chat_summary, s.group_notes, s.valence, s.arousal, s.dominance,
@@ -42,8 +54,17 @@ func Load(db sessionReader, group string) (State, error) {
 			coalesce(s.emotion_updated_at,''), coalesce(l.text,''), coalesce(g.text,'')
 		FROM nyabot_sessions s LEFT JOIN nyabot_persona_life l ON l.preset=s.preset
 		LEFT JOIN nyabot_persona_group g ON g.session_id=s.id AND g.preset=s.preset WHERE s.id=?`, group).
-		Scan(&s.Preset, &s.Summary, &s.Notes, &s.Mood[0], &s.Mood[1], &s.Mood[2], &read, &climbed, &spoke, &updated, &s.Life, &s.Layer)
+		Scan(&s.Preset, &s.Summary, &rawNotes, &s.Mood[0], &s.Mood[1], &s.Mood[2], &read, &climbed, &spoke, &updated, &rawLife, &rawLayer)
 	if err != nil {
+		return s, err
+	}
+	if s.Notes, err = ParseGroupNotes(rawNotes); err != nil {
+		return s, err
+	}
+	if s.Life, err = ParsePersonaLife(rawLife); err != nil {
+		return s, err
+	}
+	if s.Layer, err = ParsePersonaGroup(rawLayer); err != nil {
 		return s, err
 	}
 	for dst, value := range map[*time.Time]string{&s.Read: read, &s.Climbed: climbed, &s.Spoke: spoke, &s.Updated: updated} {

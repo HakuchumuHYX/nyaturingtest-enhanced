@@ -20,8 +20,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/page"
@@ -33,6 +31,7 @@ import (
 	"golang.org/x/text/message"
 
 	"autochat/plugins/nyaturingtest/persona"
+	"autochat/plugins/nyaturingtest/storage"
 )
 
 //go:embed *.html
@@ -197,24 +196,30 @@ func (p Impression) Fields(now time.Time, avatar []byte) map[string]string {
 
 func weekday(t time.Time) string { return string([]rune("日一二三四五六")[t.Weekday()]) }
 
-var eventDate = regexp.MustCompile(`^(\d{4})-(\d\d)\S*\s+(.+)$`)
-var aliases = regexp.MustCompile(`[^／/、]*[／/、]|[^／/、]+$`)
-var sinceDate = regexp.MustCompile(`（自\s*\d{4}-(\d\d)-(\d\d)）`)
-var dated = regexp.MustCompile(`(?s)^(\d\d)-(\d\d)\s*(.*)`)
-var datedBreak = regexp.MustCompile(`([。；])\s*(\d\d-\d\d)`)
+func short(month, day string) string {
+	return strings.TrimPrefix(month, "0") + "." + strings.TrimPrefix(day, "0")
+}
 
-func recentEvents(lines []string) (string, error) {
+func shortMonthDay(s string) string {
+	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
+		return short(s[5:7], s[8:10])
+	}
+	if len(s) == 5 && s[2] == '-' {
+		return short(s[:2], s[3:5])
+	}
+	return s
+}
+
+func recentEvents(events []storage.GroupEvent) (string, error) {
 	var b strings.Builder
 	months := []string{"", "一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"}
 	var previous string
-	for i, line := range lines {
+	for i, ev := range events {
 		year, month := "", ""
-		if m := eventDate.FindStringSubmatch(line); m != nil {
-			n, _ := strconv.Atoi(m[2])
-			if n == 0 || n >= len(months) {
-				return "", fmt.Errorf("群志月份无效: %d", n)
-			}
-			year, month, line = m[1], months[n], m[3]
+		if t, err := time.Parse("2006-01", ev.Month); err == nil {
+			year, month = fmt.Sprintf("%04d", t.Year()), months[int(t.Month())]
+		} else if ev.Month != "" {
+			return "", fmt.Errorf("群志月份无效: %q", ev.Month)
 		}
 		if i == 0 || previous != year+month {
 			if i > 0 {
@@ -223,164 +228,141 @@ func recentEvents(lines []string) (string, error) {
 			fmt.Fprintf(&b, `<div class="month"><div class="month-label"><b>%s</b><small>%s</small></div><ul>`, month, year)
 			previous = year + month
 		}
-		fmt.Fprintf(&b, "<li>%s</li>", escape(line))
+		fmt.Fprintf(&b, "<li>%s</li>", escape(ev.Text))
 	}
-	if len(lines) > 0 {
+	if len(events) > 0 {
 		b.WriteString("</ul></div>")
 	}
 	return b.String(), nil
 }
 
-// Notes 把群志原文按小节解析为群志卡片的模板字段。
-func Notes(name, text string, updated time.Time) (map[string]string, error) {
+// Notes 把结构化群志渲染为群志卡片的模板字段。
+func Notes(name string, notes storage.GroupNotes, updated time.Time) (map[string]string, error) {
 	date := ""
 	if !updated.IsZero() {
 		date = updated.Format("整理至 2006 年 1 月 2 日 15:04")
 	}
 	var b strings.Builder
-	for _, s := range sections(text) {
-		fmt.Fprintf(&b, `<section><h2>%s</h2><div class="body">`, escape(s.title))
-		switch {
-		case s.empty():
-			b.WriteString(`<p class="empty">暂无</p>`)
-		case s.title == "近期":
-			events, err := recentEvents(s.lines)
-			if err != nil {
-				return nil, err
-			}
-			b.WriteString(events)
-		case s.title == "称呼与梗":
-			b.WriteString(`<dl class="terms">`)
-			for _, line := range s.lines {
-				term, meaning := line, ""
-				if i := strings.IndexAny(line, "：:"); i >= 0 {
-					_, size := utf8.DecodeRuneInString(line[i:])
-					term, meaning = line[:i], line[i+size:]
-				}
-				b.WriteString("<dt>")
-				for _, alias := range aliases.FindAllString(strings.TrimSpace(term), -1) {
-					fmt.Fprintf(&b, "<span>%s</span>", escape(alias))
-				}
-				fmt.Fprintf(&b, "</dt><dd>%s</dd>", escape(strings.TrimSpace(meaning)))
-			}
-			b.WriteString("</dl>")
-		default:
-			class := "text"
-			if s.title == "群像" {
-				class = "lead"
-			}
-			for _, line := range s.lines {
-				fmt.Fprintf(&b, `<p class="%s">%s</p>`, class, escape(line))
-			}
-		}
-		b.WriteString("</div></section>")
+
+	b.WriteString(`<section><h2>群像</h2><div class="body">`)
+	if notes.Overview == "" {
+		b.WriteString(`<p class="empty">暂无</p>`)
+	} else {
+		fmt.Fprintf(&b, `<p class="lead">%s</p>`, escape(notes.Overview))
 	}
+	b.WriteString("</div></section>")
+
+	b.WriteString(`<section><h2>日常</h2><div class="body">`)
+	if len(notes.Daily) == 0 {
+		b.WriteString(`<p class="empty">暂无</p>`)
+	} else {
+		for _, line := range notes.Daily {
+			fmt.Fprintf(&b, `<p class="text">%s</p>`, escape(line))
+		}
+	}
+	b.WriteString("</div></section>")
+
+	b.WriteString(`<section><h2>称呼与梗</h2><div class="body">`)
+	if len(notes.Terms) == 0 {
+		b.WriteString(`<p class="empty">暂无</p>`)
+	} else {
+		b.WriteString(`<dl class="terms">`)
+		for _, term := range notes.Terms {
+			b.WriteString("<dt>")
+			for j, alias := range term.Aliases {
+				suffix := ""
+				if j+1 < len(term.Aliases) {
+					suffix = "／"
+				}
+				fmt.Fprintf(&b, "<span>%s%s</span>", escape(alias), suffix)
+			}
+			fmt.Fprintf(&b, "</dt><dd>%s</dd>", escape(term.Meaning))
+		}
+		b.WriteString("</dl>")
+	}
+	b.WriteString("</div></section>")
+
+	b.WriteString(`<section><h2>近期</h2><div class="body">`)
+	if len(notes.Recent) == 0 {
+		b.WriteString(`<p class="empty">暂无</p>`)
+	} else {
+		events, err := recentEvents(notes.Recent)
+		if err != nil {
+			return nil, err
+		}
+		b.WriteString(events)
+	}
+	b.WriteString("</div></section>")
+
 	return map[string]string{"title": escape(name), "date": date, "sections": b.String()}, nil
 }
 
-type section struct {
-	title string
-	lines []string
-}
-
-func (s section) empty() bool { return len(s.lines) == 1 && s.lines[0] == "暂无" }
-func sections(text string) []section {
-	var result []section
-	for raw := range strings.SplitSeq(text, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
+func lifeHTML(life storage.PersonaLife, seed string) string {
+	if life.Empty() {
+		if seed == "" {
+			return ""
+		}
+		return `<p class="lead">` + escape(seed) + `</p>`
+	}
+	var b strings.Builder
+	for _, s := range life.Sections() {
+		if s.Body == "" {
 			continue
 		}
-		if rest, ok := strings.CutPrefix(line, "【"); ok {
-			if title, tail, found := strings.Cut(rest, "】"); found && title != "" {
-				result = append(result, section{title: title})
-				line = strings.TrimSpace(tail)
-				if line == "" {
-					continue
-				}
-			}
+		if s.Title == "现状" {
+			fmt.Fprintf(&b, `<p class="lead">%s</p>`, escape(s.Body))
+			continue
 		}
-		if len(result) == 0 {
-			result = append(result, section{})
-		}
-		last := &result[len(result)-1]
-		first, n := utf8.DecodeRuneInString(line)
-		if strings.ContainsRune("-•·*", first) {
-			line = strings.TrimLeftFunc(line[n:], unicode.IsSpace)
-		}
-		last.lines = append(last.lines, line)
+		fmt.Fprintf(&b, `<p class="para"><b>%s</b>%s</p>`, escape(s.Title), escape(s.Body))
 	}
-	return result
+	return b.String()
 }
 
-func short(month, day string) string {
-	return strings.TrimPrefix(month, "0") + "." + strings.TrimPrefix(day, "0")
-}
-
-func datedList(title, class string, items []string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, `<span class="list-title">%s</span><ul class="list %s">`, escape(title), class)
-	for _, item := range items {
-		when := ""
-		if m := dated.FindStringSubmatch(item); m != nil {
-			when, item = short(m[1], m[2]), m[3]
-		}
-		fmt.Fprintf(&b, "<li><time>%s</time><span>%s</span></li>", when, escape(item))
-	}
-	return b.String() + "</ul>"
-}
-
-func personaText(text string, group bool) string {
-	if group && text == "" {
+func groupHTML(group storage.PersonaGroup) string {
+	if group.Empty() {
 		return `<p class="para empty">还没整理过，每天 03:30 整理一次</p>`
 	}
 	var b strings.Builder
-	for _, s := range sections(text) {
-		raw := strings.Join(s.lines, "")
-		title := s.title
-		if !group && title == "现状" {
-			fmt.Fprintf(&b, `<p class="lead">%s</p>`, escape(raw))
-			continue
-		}
-		if group && title == "在这个群的样子" {
-			title = "沾上的说法"
-			matches := sinceDate.FindAllStringSubmatchIndex(raw, -1)
-			if len(matches) > 0 {
-				b.WriteString(`<span class="list-title">沾上的说法</span><ul class="list styles">`)
-				start := 0
-				for _, m := range matches {
-					phrase := strings.Trim(raw[start:m[0]], " 。；")
-					if phrase != "" {
-						fmt.Fprintf(&b, "<li>%s<time>%s 起</time></li>", escape(phrase), short(raw[m[2]:m[3]], raw[m[4]:m[5]]))
-					}
-					start = m[1]
-				}
-				if tail := strings.Trim(raw[start:], " 。；"); tail != "" {
-					fmt.Fprintf(&b, "<li>%s</li>", escape(tail))
-				}
-				b.WriteString("</ul>")
-				continue
+	if len(group.Styles) > 0 {
+		b.WriteString(`<span class="list-title">沾上的说法</span><ul class="list styles">`)
+		for _, s := range group.Styles {
+			if s.Since != "" {
+				fmt.Fprintf(&b, "<li>%s<time>%s 起</time></li>", escape(s.Text), escape(shortMonthDay(s.Since)))
+			} else {
+				fmt.Fprintf(&b, "<li>%s</li>", escape(s.Text))
 			}
 		}
-		if group && title == "说过的话、答应的事" && !s.empty() {
-			var items []string
-			for _, line := range s.lines {
-				for item := range strings.SplitSeq(datedBreak.ReplaceAllString(line, "$1\n$2"), "\n") {
-					if item = strings.TrimSpace(item); item != "" {
-						items = append(items, item)
-					}
-				}
-			}
-			b.WriteString(datedList(title, "dated", items))
-			continue
+		b.WriteString("</ul>")
+	} else {
+		b.WriteString(`<p class="para"><b>在这个群的样子</b><span class="empty">暂无</span></p>`)
+	}
+	if group.Relation != "" {
+		fmt.Fprintf(&b, `<p class="para"><b>和这个群</b>%s</p>`, escape(group.Relation))
+	} else {
+		b.WriteString(`<p class="para"><b>和这个群</b><span class="empty">暂无</span></p>`)
+	}
+	if len(group.Commitments) > 0 {
+		b.WriteString(`<span class="list-title">说过的话、答应的事</span><ul class="list dated">`)
+		for _, c := range group.Commitments {
+			fmt.Fprintf(&b, "<li><time>%s</time><span>%s</span></li>", escape(shortMonthDay(c.Date)), escape(c.Text))
 		}
-		body := escape(raw)
-		if s.empty() {
-			body = `<span class="empty">暂无</span>`
-		}
-		fmt.Fprintf(&b, `<p class="para"><b>%s</b>%s</p>`, escape(title), body)
+		b.WriteString("</ul>")
+	} else {
+		b.WriteString(`<p class="para"><b>说过的话、答应的事</b><span class="empty">暂无</span></p>`)
 	}
 	return b.String()
+}
+
+func diaryHTML(entries []storage.DatedEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(`<span class="list-title">最近的日记</span><ul class="list dated diary">`)
+	for _, entry := range entries {
+		fmt.Fprintf(&b, "<li><time>%s</time><span>%s</span></li>", escape(shortMonthDay(entry.Day)), escape(entry.Text))
+	}
+	return b.String() + "</ul>"
 }
 
 // Change 是人生线或群层的一次成长改动记录。
@@ -397,18 +379,15 @@ func (c Change) label() string {
 }
 
 // Persona 生成人设卡片字段和纯文本备用内容，包含人生线、群层、日记、改动和成长尺。
-func Persona(name, since, life, group, groupName string, history []Change, diary []string, now time.Time) (map[string]string, string, error) {
+func Persona(name, since string, life storage.PersonaLife, seed string, group storage.PersonaGroup, groupName string, history []Change, diary []storage.DatedEntry, now time.Time) (map[string]string, string, error) {
 	recent := history[:min(4, len(history))]
 	diary = diary[max(0, len(diary)-3):]
 	fields := map[string]string{
 		"name":       escape(name),
 		"since":      escape(since),
-		"life":       personaText(life, false),
-		"group":      personaText(group, true),
+		"life":       lifeHTML(life, seed) + diaryHTML(diary),
+		"group":      groupHTML(group),
 		"group_name": escape(groupName),
-	}
-	if len(diary) > 0 {
-		fields["life"] += datedList("最近的日记", "dated diary", diary)
 	}
 	var lines []string
 	if len(recent) > 0 {
@@ -424,7 +403,13 @@ func Persona(name, since, life, group, groupName string, history []Change, diary
 	if err == nil {
 		fields["ruler"] = ruler(fields, history, start, now)
 	}
-	fallback := fmt.Sprintf("[人生线]\n%s\n\n[最近的日记]\n%s\n\n[在这个群]\n%s\n\n[最近的改动]\n%s", life, cmp.Or(strings.Join(diary, "\n"), "还没有"), cmp.Or(group, "还没整理过（每天 03:30 整理）"), cmp.Or(strings.Join(lines, "\n"), "无"))
+	diaryLines := make([]string, 0, len(diary))
+	for _, entry := range diary {
+		diaryLines = append(diaryLines, entry.FormatLine())
+	}
+	lifeText := cmp.Or(life.Render(), seed)
+	groupText := group.Render()
+	fallback := fmt.Sprintf("[人生线]\n%s\n\n[最近的日记]\n%s\n\n[在这个群]\n%s\n\n[最近的改动]\n%s", lifeText, cmp.Or(strings.Join(diaryLines, "\n"), "还没有"), cmp.Or(groupText, "还没整理过（每天 03:30 整理）"), cmp.Or(strings.Join(lines, "\n"), "无"))
 	return fields, fallback, err
 }
 

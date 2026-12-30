@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS "nyabot_memories" (
 CREATE TABLE IF NOT EXISTS "nyabot_persona_history" (
     "id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
     "scope" VARCHAR(16) NOT NULL,
-    "key" VARCHAR(255) NOT NULL,
+    "preset" VARCHAR(255) NOT NULL DEFAULT '',
+    "session_id" VARCHAR(255) NOT NULL DEFAULT '',
     "date" DATE NOT NULL,
     "text" TEXT NOT NULL,
     "changes" TEXT NOT NULL
@@ -129,7 +130,8 @@ CREATE TABLE IF NOT EXISTS "nyabot_stickers" (
     "reaction" TEXT NOT NULL,
     "subject" TEXT NOT NULL,
     "tags" JSON NOT NULL,
-    "source" VARCHAR(255) NOT NULL,
+    "source_kind" VARCHAR(16) NOT NULL DEFAULT '',
+    "source_id" VARCHAR(255) NOT NULL DEFAULT '',
     "embedding" BLOB,
     "embedding_model" VARCHAR(255) NOT NULL,
     "blocked" INT NOT NULL,
@@ -217,7 +219,7 @@ CREATE INDEX IF NOT EXISTS "idx_memories_session_subject" ON "nyabot_memories" (
 
 CREATE INDEX IF NOT EXISTS "idx_memories_expires_at" ON "nyabot_memories" ("expires_at");
 
-CREATE INDEX IF NOT EXISTS "idx_persona_history_key" ON "nyabot_persona_history" ("scope", "key", "date");
+CREATE INDEX IF NOT EXISTS "idx_persona_history_lookup" ON "nyabot_persona_history" ("scope", "preset", "session_id", "date");
 
 CREATE INDEX IF NOT EXISTS "idx_threads_session_forget" ON "nyabot_threads" ("session_id", "forget_at");
 

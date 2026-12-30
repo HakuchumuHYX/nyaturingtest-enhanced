@@ -496,7 +496,10 @@ func (s *Session) expand(self int64, m messages.Message) error {
 		pic, reason, err := s.Images.ReadPicture(s.ctx, part.Get("url").Str, part.Get("file_unique").String())
 		if err != nil {
 			s.Store.Warningf("转发图片处理失败: %v", err)
-			return cmp.Or(reason, fallback)
+			if reason != "" {
+				return "[" + reason + "]"
+			}
+			return fallback
 		}
 		img := pic.Input
 		img.Label = fmt.Sprintf("图%d", len(pictures)+1)
